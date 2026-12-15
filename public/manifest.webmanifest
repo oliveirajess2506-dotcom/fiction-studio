@@ -1,0 +1,27 @@
+{
+  "name": "Fiction Studio",
+  "short_name": "Fiction Studio",
+  "description": "Biblioteca pessoal literária para criação, leitura e escrita de histórias e fanfics interativas com IA.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FAF7F3",
+  "theme_color": "#FAF7F3",
+  "lang": "pt-BR",
+  "categories": ["books", "entertainment", "lifestyle"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

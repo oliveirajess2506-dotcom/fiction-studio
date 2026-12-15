@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+
+# Local environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Local SQLite database & uploaded media
+data/
+
+# OS & editor files
+.DS_Store
+*.log
