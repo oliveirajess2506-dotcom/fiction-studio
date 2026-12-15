@@ -1,13 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 let cachedAdminClient: SupabaseClient | null = null;
 let cachedAnonClient: SupabaseClient | null = null;
+let bucketEnsured = false;
+
+export function getSupabaseBucketName(): string {
+  return process.env.SUPABASE_STORAGE_BUCKET?.trim() || 'fiction-studio-media';
+}
 
 export function isSupabaseConfigured(): boolean {
   return Boolean(
-    process.env.SUPABASE_URL?.trim() &&
-      process.env.SUPABASE_ANON_KEY?.trim() &&
-      process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
+    process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
   );
 }
 
@@ -29,14 +34,36 @@ export function getSupabaseAdmin(): SupabaseClient | null {
 }
 
 export function getSupabaseAnon(): SupabaseClient | null {
-  if (!isSupabaseConfigured()) return null;
+  if (!process.env.SUPABASE_URL?.trim() || !process.env.SUPABASE_ANON_KEY?.trim()) return null;
   if (!cachedAnonClient) {
     cachedAnonClient = createClient(
-      process.env.SUPABASE_URL!.trim(),
-      process.env.SUPABASE_ANON_KEY!.trim()
+      process.env.SUPABASE_URL.trim(),
+      process.env.SUPABASE_ANON_KEY.trim()
     );
   }
   return cachedAnonClient;
+}
+
+export async function ensureSupabaseBucket(): Promise<boolean> {
+  const admin = getSupabaseAdmin();
+  if (!admin) return false;
+  if (bucketEnsured) return true;
+
+  const bucket = getSupabaseBucketName();
+  const { data: buckets } = await admin.storage.listBuckets();
+  const exists = buckets?.some((b) => b.name === bucket);
+  if (!exists) {
+    const { error } = await admin.storage.createBucket(bucket, {
+      public: false,
+      fileSizeLimit: 52428800, // 50 MB
+    });
+    if (error && !error.message.toLowerCase().includes('already exists')) {
+      console.error('[Supabase Storage] Falha ao criar bucket:', error.message);
+      return false;
+    }
+  }
+  bucketEnsured = true;
+  return true;
 }
 
 export async function uploadMediaToSupabase(
@@ -46,7 +73,8 @@ export async function uploadMediaToSupabase(
 ): Promise<string | null> {
   const admin = getSupabaseAdmin();
   if (!admin) return null;
-  const bucket = process.env.SUPABASE_STORAGE_BUCKET || 'fiction-studio-media';
+  await ensureSupabaseBucket();
+  const bucket = getSupabaseBucketName();
   const { error } = await admin.storage.from(bucket).upload(storagePath, buffer, {
     contentType,
     upsert: true,
@@ -55,8 +83,81 @@ export async function uploadMediaToSupabase(
     console.error('[Supabase Storage] Upload failed:', error.message);
     return null;
   }
-  const { data } = admin.storage.from(bucket).getPublicUrl(storagePath);
-  return data?.publicUrl || null;
+  // Signed URL longa (1 ano) para bucket privado seguro
+  const { data } = await admin.storage.from(bucket).createSignedUrl(storagePath, 60 * 60 * 24 * 365);
+  return data?.signedUrl || null;
+}
+
+const DB_SNAPSHOT_PATH = 'system/fiction-studio.db';
+
+/**
+ * Na inicialização do servidor (ex.: Render após dormir/redeploy),
+ * restaura automaticamente o banco SQLite mais recente salvo no Supabase Storage.
+ */
+export async function restoreDatabaseFromSupabase(dbPath: string): Promise<boolean> {
+  const admin = getSupabaseAdmin();
+  if (!admin) return false;
+
+  try {
+    await ensureSupabaseBucket();
+    const bucket = getSupabaseBucketName();
+    const { data, error } = await admin.storage.from(bucket).download(DB_SNAPSHOT_PATH);
+    if (error || !data) {
+      return false;
+    }
+    const arrayBuffer = await data.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    if (buffer.length < 100) return false;
+
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    // Remove WAL/SHM antigos se existirem antes de restaurar
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(dbPath + suffix)) fs.unlinkSync(dbPath + suffix);
+    }
+    fs.writeFileSync(dbPath, buffer);
+    console.log(`[Supabase Cloud] Banco restaurado da nuvem (${buffer.length} bytes).`);
+    return true;
+  } catch (err) {
+    console.error('[Supabase Cloud] Erro ao restaurar banco:', err);
+    return false;
+  }
+}
+
+let syncTimer: NodeJS.Timeout | null = null;
+let syncInFlight = false;
+
+export function scheduleDatabaseCloudSync(
+  checkpointAndReadSnapshot: () => Buffer | null
+): void {
+  if (!isSupabaseConfigured()) return;
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = setTimeout(async () => {
+    if (syncInFlight) return;
+    syncInFlight = true;
+    try {
+      const admin = getSupabaseAdmin();
+      if (!admin) return;
+      await ensureSupabaseBucket();
+      const snapshot = checkpointAndReadSnapshot();
+      if (!snapshot || snapshot.length < 100) return;
+
+      const bucket = getSupabaseBucketName();
+      const { error } = await admin.storage.from(bucket).upload(DB_SNAPSHOT_PATH, snapshot, {
+        contentType: 'application/x-sqlite3',
+        upsert: true,
+      });
+      if (error) {
+        console.error('[Supabase Cloud] Falha ao sincronizar banco:', error.message);
+      }
+    } catch (err) {
+      console.error('[Supabase Cloud] Erro inesperado ao sincronizar:', err);
+    } finally {
+      syncInFlight = false;
+    }
+  }, 1500);
 }
 
 export async function checkSupabaseHealth(): Promise<{
@@ -69,23 +170,22 @@ export async function checkSupabaseHealth(): Promise<{
       configured: false,
       connected: false,
       message:
-        'Supabase não configurado. Usando banco de dados SQLite local persistente. Preencha SUPABASE_URL, SUPABASE_ANON_KEY e SUPABASE_SERVICE_ROLE_KEY no .env para ativar a nuvem.',
+        'Supabase não configurado. Usando banco SQLite local. Preencha SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY no servidor para ativar persistência automática na nuvem.',
     };
   }
   try {
-    const admin = getSupabaseAdmin()!;
-    const { error } = await admin.from('profiles').select('id').limit(1);
-    if (error) {
+    const ok = await ensureSupabaseBucket();
+    if (!ok) {
       return {
         configured: true,
         connected: false,
-        message: `Supabase configurado, mas a verificação retornou erro: ${error.message}. Confirme se a migração supabase/migrations/001_initial_schema.sql foi executada.`,
+        message: 'Supabase configurado, mas não foi possível acessar o Storage. Verifique SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY.',
       };
     }
     return {
       configured: true,
       connected: true,
-      message: 'Conectado ao Supabase com sucesso.',
+      message: `Conectado ao Supabase! Sincronização automática na nuvem ativa (bucket privado "${getSupabaseBucketName()}").`,
     };
   } catch (err) {
     return {

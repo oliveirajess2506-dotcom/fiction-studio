@@ -98,6 +98,16 @@ export class FictionDatabase {
     this.db.close();
   }
 
+  public checkpointAndReadSnapshot(): Buffer | null {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      if (!fs.existsSync(this.dbPath)) return null;
+      return fs.readFileSync(this.dbPath);
+    } catch {
+      return null;
+    }
+  }
+
   private initSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS users (
