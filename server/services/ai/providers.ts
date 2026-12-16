@@ -300,18 +300,49 @@ export async function invokeAIProvider(
   }
 }
 
-async function callGemini(
-  creds: ResolvedProviderCredentials,
+const GEMINI_OVERLOAD_FALLBACKS = ['gemini-2.5-flash', 'gemini-3.8-flash-lite', 'gemini-2.5-flash-lite'];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatFriendlyGeminiError(status: number, rawBody: string): string {
+  let detail = '';
+  try {
+    const parsed = JSON.parse(rawBody) as { error?: { message?: string; status?: string } };
+    detail = parsed.error?.message || '';
+  } catch {
+    detail = rawBody.slice(0, 200);
+  }
+
+  if (status === 503 || status === 502 || status === 504 || /high demand|unavailable|overloaded/i.test(detail)) {
+    return 'O servidor do Google Gemini está com muita procura neste momento (pico temporário). Aguarde alguns segundos e tente novamente.';
+  }
+  if (status === 429 || /quota|rate limit|resource_exhausted/i.test(detail)) {
+    return 'O limite temporário de uso da sua chave do Google Gemini foi atingido. Aguarde cerca de 1 minuto e tente novamente.';
+  }
+  if (status === 401 || status === 403 || /api key/i.test(detail)) {
+    return 'A chave da API do Google Gemini está inválida ou sem permissão. Verifique em Configurações → Provedor de IA.';
+  }
+  return `O Google Gemini retornou um erro temporário (${status}): ${detail || 'tente novamente em instantes.'}`;
+}
+
+async function callGeminiOnce(
+  apiKey: string,
+  model: string,
   req: AICompletionRequest
-): Promise<AICompletionResponse> {
+): Promise<
+  | { ok: true; response: AICompletionResponse }
+  | { ok: false; status: number; errText: string }
+> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    creds.model
+    model
   )}:generateContent`;
 
-  const isGemini3OrNewer = /^gemini-[34]/i.test(creds.model);
+  const isGemini3OrNewer = /^gemini-[34]/i.test(model);
   const safeMaxTokens = isGemini3OrNewer
     ? Math.max(req.maxTokens ?? 8192, 16384)
-    : req.maxTokens ?? 4096;
+    : Math.max(req.maxTokens ?? 4096, 8192);
 
   const body: Record<string, unknown> = {
     systemInstruction: {
@@ -336,14 +367,14 @@ async function callGemini(
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'x-goog-api-key': creds.apiKey,
+      'x-goog-api-key': apiKey,
     },
     body: JSON.stringify(body),
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Erro na API do Gemini (${res.status}): ${errText.slice(0, 400)}`);
+    return { ok: false, status: res.status, errText };
   }
 
   const data = (await res.json()) as {
@@ -362,17 +393,62 @@ async function callGemini(
       .trim() || '';
 
   if (!text) {
-    throw new Error('A API do Gemini retornou uma resposta vazia.');
+    return { ok: false, status: 502, errText: 'A API do Gemini retornou uma resposta vazia.' };
   }
 
   return {
-    text,
-    provider: 'gemini',
-    model: creds.model,
-    promptTokens: data.usageMetadata?.promptTokenCount ?? 0,
-    completionTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
-    totalTokens: data.usageMetadata?.totalTokenCount ?? 0,
+    ok: true,
+    response: {
+      text,
+      provider: 'gemini',
+      model,
+      promptTokens: data.usageMetadata?.promptTokenCount ?? 0,
+      completionTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
+      totalTokens: data.usageMetadata?.totalTokenCount ?? 0,
+    },
   };
+}
+
+async function callGemini(
+  creds: ResolvedProviderCredentials,
+  req: AICompletionRequest
+): Promise<AICompletionResponse> {
+  // 1. Tenta o modelo principal (com até 2 tentativas rápidas se houver pico 503/5xx)
+  let lastStatus = 500;
+  let lastErrText = '';
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await callGeminiOnce(creds.apiKey, creds.model, req);
+    if (result.ok) return result.response;
+
+    lastStatus = result.status;
+    lastErrText = result.errText;
+
+    const isRetryable = [429, 500, 502, 503, 504].includes(result.status);
+    if (!isRetryable) {
+      throw new Error(formatFriendlyGeminiError(result.status, result.errText));
+    }
+    if (attempt === 0) {
+      await sleep(1600);
+    }
+  }
+
+  // 2. Se o modelo principal continuar sobrecarregado (503/429/5xx), tenta modelos reservas do Gemini
+  for (const fallbackModel of GEMINI_OVERLOAD_FALLBACKS) {
+    if (fallbackModel === creds.model) continue;
+    const result = await callGeminiOnce(creds.apiKey, fallbackModel, req);
+    if (result.ok) {
+      console.log(`[Gemini] Fallback automático bem-sucedido usando ${fallbackModel} após erro ${lastStatus}.`);
+      return result.response;
+    }
+    // Se um fallback não existir (404), simplesmente pula para o próximo
+    if (result.status !== 404) {
+      lastStatus = result.status;
+      lastErrText = result.errText;
+    }
+  }
+
+  throw new Error(formatFriendlyGeminiError(lastStatus, lastErrText));
 }
 
 async function callOpenAICompatible(
