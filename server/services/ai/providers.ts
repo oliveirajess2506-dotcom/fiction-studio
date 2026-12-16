@@ -309,6 +309,10 @@ async function callGemini(
   )}:generateContent`;
 
   const isGemini3OrNewer = /^gemini-[34]/i.test(creds.model);
+  const safeMaxTokens = isGemini3OrNewer
+    ? Math.max(req.maxTokens ?? 8192, 16384)
+    : req.maxTokens ?? 4096;
+
   const body: Record<string, unknown> = {
     systemInstruction: {
       parts: [{ text: req.systemPrompt }],
@@ -320,8 +324,10 @@ async function callGemini(
       },
     ],
     generationConfig: {
-      ...(isGemini3OrNewer ? {} : { temperature: req.temperature ?? 0.85 }),
-      maxOutputTokens: req.maxTokens ?? 4096,
+      ...(isGemini3OrNewer
+        ? { thinkingConfig: { thinkingLevel: 'LOW' } }
+        : { temperature: req.temperature ?? 0.85 }),
+      maxOutputTokens: safeMaxTokens,
       ...(req.expectJson ? { responseMimeType: 'application/json' } : {}),
     },
   };

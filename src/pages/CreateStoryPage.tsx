@@ -2,13 +2,14 @@ import React, { useState } from 'react';
 import {
   BookMarked,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Feather,
   Globe,
   Search,
   Send,
   Sparkles,
   UserCheck,
-  Wand2,
 } from 'lucide-react';
 import type {
   Character,
@@ -49,6 +50,9 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
   const [illustrationsEnabled, setIllustrationsEnabled] = useState(true);
   const [showOptionalSettings, setShowOptionalSettings] = useState(false);
 
+  const [manualTitleEdited, setManualTitleEdited] = useState(false);
+  const [manualUniverseEdited, setManualUniverseEdited] = useState(false);
+
   // Pesquisa de Pessoas Reais
   const [figureName, setFigureName] = useState('');
   const [figureContextHint, setFigureContextHint] = useState('');
@@ -60,12 +64,12 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
 
   const [characters, setCharacters] = useState<DraftCharacter[]>([]);
 
-  // Criação Conversacional com a IA
+  // Conversa unificada de criação
   const [chatMessages, setChatMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string }>>([
     {
       role: 'assistant',
       content:
-        'Me conte sua ideia livremente — pode escrever os nomes dos personagens, quem criou a protagonista, o universo, o clima do romance e tudo o que você já imaginou. Tudo o que você escrever aqui será preservado fielmente na sua história.',
+        'Me conte sua ideia livremente — nomes dos personagens, quem criou a protagonista, o universo e o clima que você imagina. Você pode conversar comigo para lapidar a ideia ou clicar direto em "Começar História" quando quiser!',
     },
   ]);
   const [chatInput, setChatInput] = useState('');
@@ -105,7 +109,7 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     setResearchResult(null);
     setFigureName('');
     setFigureContextHint('');
-    onNotify(`${candidate.name} confirmado(a) e adicionado(a) como referência ficcional.`);
+    onNotify(`${candidate.name} confirmado(a) na história.`);
   };
 
   const addManualPublicFigure = () => {
@@ -131,11 +135,8 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     setManualProfession('');
     setFictionalAdaptation('');
     setResearchResult(null);
-    onNotify('Referência de pessoa real adicionada com adaptações ficcionais.');
+    onNotify('Referência adicionada com adaptações ficcionais.');
   };
-
-  const [manualTitleEdited, setManualTitleEdited] = useState(false);
-  const [manualUniverseEdited, setManualUniverseEdited] = useState(false);
 
   const handleSendChat = async () => {
     if (!chatInput.trim() || chatLoading) return;
@@ -145,15 +146,12 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     setChatLoading(true);
     setChatError(null);
 
-    // Envia apenas a conversa real da usuária (sem a mensagem inicial de boas-vindas)
     const realConversation = nextMessages.slice(1);
     const allUserText = realConversation
       .filter((m) => m.role === 'user')
       .map((m) => m.content)
       .join('\n\n');
-    if (allUserText) {
-      setPremise(allUserText);
-    }
+    if (allUserText) setPremise(allUserText);
 
     try {
       const res = await api.conversationalStorySetup({
@@ -175,7 +173,6 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
       if (d.universeEra?.trim()) setUniverseEra(d.universeEra.trim());
       if (d.genre?.trim()) setGenre(d.genre.trim());
       if (d.romanceSubgenre?.trim()) setRomanceSubgenre(d.romanceSubgenre.trim());
-      // Mantém sempre o texto exato da usuária + resumo estruturado sem nunca sobrescrever detalhes dela
       if (d.premise?.trim()) {
         setPremise(
           allUserText && !d.premise.toLowerCase().includes(allUserText.slice(0, 24).toLowerCase())
@@ -185,7 +182,6 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
       }
       if (d.suggestedCharacters?.length) {
         setCharacters((prev) => {
-          // Mantém pessoas reais já confirmadas manualmente e substitui sugestões antigas pelas atuais
           const confirmedReal = prev.filter((p) => p.origin === 'pessoa_real' && p.publicContext);
           const confirmedNames = new Set(confirmedReal.map((p) => p.name.toLowerCase()));
           const incoming = d.suggestedCharacters!
@@ -205,42 +201,35 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao conversar com a editora IA.';
       setChatError(msg);
-      const userNotes = realConversation
-        .filter((m) => m.role === 'user')
-        .map((m) => m.content)
-        .join('\n\n');
-      if (userNotes) {
-        setPremise(userNotes);
-      }
     } finally {
       setChatLoading(false);
     }
   };
 
-  const handleCreateStory = async (e: React.FormEvent) => {
-    e.preventDefault();
-
-    // Captura 100% do que a usuária escreveu no chat (inclusive se ainda houver texto digitado não enviado)
+  const handleCreateStory = async () => {
     const userChatTexts = chatMessages
       .slice(1)
       .filter((m) => m.role === 'user')
       .map((m) => m.content.trim())
       .filter(Boolean);
-    if (chatInput.trim()) {
-      userChatTexts.push(chatInput.trim());
-    }
-    const verbatimBriefing = userChatTexts.join('\n\n');
+    if (chatInput.trim()) userChatTexts.push(chatInput.trim());
 
+    const verbatimBriefing = userChatTexts.join('\n\n');
     const finalPremise =
-      premise.trim() && verbatimBriefing && !premise.includes(verbatimBriefing.slice(0, 30))
-        ? `${premise.trim()}\n\nNotas exatas da usuária:\n${verbatimBriefing}`
-        : premise.trim() || verbatimBriefing;
+      premise.trim() && verbatimBriefing && !premise.includes(verbatimBriefing.slice(0, 28))
+        ? `${verbatimBriefing}\n\n${premise.trim()}`
+        : verbatimBriefing || premise.trim();
+
+    if (!finalPremise && !title.trim()) {
+      onNotify('Escreva pelo menos uma frase contando sua ideia antes de começar!');
+      return;
+    }
 
     const finalTitle =
       title.trim() ||
-      (finalPremise ? finalPremise.slice(0, 48) : '') ||
+      (finalPremise ? finalPremise.split(/[.!?\n]/)[0].slice(0, 48).trim() : '') ||
       (modality === 'existing_universe'
-        ? `Nova Fanfic — ${universeName || 'Universo'}`
+        ? `Fanfic — ${universeName || 'Nova História'}`
         : modality === 'real_person'
           ? 'Nova História Ficcional'
           : 'Novo Romance Original');
@@ -273,7 +262,7 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
           universeSource: modality === 'existing_universe' ? universeName : undefined,
         })),
       });
-      onNotify(`História "${created.title}" criada seguindo exatamente a sua ideia!`);
+      onNotify(`História "${created.title}" criada!`);
       onStoryCreated(created.id);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao criar história.');
@@ -283,202 +272,138 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
   };
 
   return (
-    <div className="page-container">
-      <header className="page-header">
+    <div className="page-container reading-container">
+      <header className="page-header" style={{ marginBottom: 18 }}>
         <div>
-          <div className="page-kicker">Novo Projeto Literário</div>
+          <div className="page-kicker">Novo Projeto</div>
           <h1 className="page-title">Criar História</h1>
           <div className="editorial-divider" />
-          <p className="page-subtitle">
-            Escolha a modalidade e comece a partir de uma ideia simples — o restante se constrói
-            com você ao longo da leitura.
-          </p>
         </div>
       </header>
 
-      {/* 3 Modalidades */}
-      <section className="modality-grid">
+      {/* Seletor compacto em 3 abas (limpo e instantâneo!) */}
+      <div className="segmented-modality" role="tablist" aria-label="Tipo de história">
         <button
           type="button"
           id="modality-existing-universe"
-          className={`modality-card ${modality === 'existing_universe' ? 'selected' : ''}`}
+          className={`segmented-btn ${modality === 'existing_universe' ? 'active' : ''}`}
           onClick={() => setModality('existing_universe')}
         >
-          <span className="modality-icon-medallion">
-            <BookMarked size={19} />
-          </span>
-          <div>
-            <h3>Universo Existente</h3>
-            <p>Harry Potter, Percy Jackson, séries e livros — com Cânone e AU separados.</p>
-          </div>
+          <BookMarked size={15} />
+          <span>Universo</span>
         </button>
-
         <button
           type="button"
           id="modality-real-person"
-          className={`modality-card ${modality === 'real_person' ? 'selected' : ''}`}
+          className={`segmented-btn ${modality === 'real_person' ? 'active' : ''}`}
           onClick={() => setModality('real_person')}
         >
-          <span className="modality-icon-medallion">
-            <UserCheck size={19} />
-          </span>
-          <div>
-            <h3>Pessoas Reais</h3>
-            <p>Personalidades públicas em ficção com pesquisa real e adaptações.</p>
-          </div>
+          <UserCheck size={15} />
+          <span>Pessoa Real</span>
         </button>
-
         <button
           type="button"
           id="modality-original"
-          className={`modality-card ${modality === 'original' ? 'selected' : ''}`}
+          className={`segmented-btn ${modality === 'original' ? 'active' : ''}`}
           onClick={() => setModality('original')}
         >
-          <span className="modality-icon-medallion">
-            <Sparkles size={19} />
-          </span>
-          <div>
-            <h3>Totalmente Original</h3>
-            <p>Personagens inéditos e universos próprios construídos organicamente.</p>
-          </div>
+          <Sparkles size={15} />
+          <span>Original</span>
         </button>
-      </section>
+      </div>
 
-      {/* Pesquisa de Pessoa Real (quando modalidade = real_person) */}
+      {/* Pesquisa de Pessoa Real (só aparece quando escolher Pessoa Real) */}
       {modality === 'real_person' && (
-        <section className="card" style={{ marginBottom: 24 }}>
-          <h2 className="section-heading">
-            <Globe size={18} />
-            Identificar Pessoa Pública &amp; Adaptação Ficcional
+        <section className="card" style={{ marginBottom: 18 }}>
+          <h2 className="section-heading" style={{ fontSize: '1.22rem' }}>
+            <Globe size={16} />
+            Buscar Pessoa Pública (Ficção)
           </h2>
-          <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)', marginTop: 0 }}>
-            Informe o nome e um contexto (ex.: <em>"Eric Pulgar" + "Flamengo"</em> ou{' '}
-            <em>"Marcel" + "Netolab Felipe Neto"</em>). A história será identificada como ficção e a
-            profissão aparecerá de forma natural, sem clichês repetitivos.
-          </p>
-
           <div className="grid-2">
             <div className="field">
-              <label htmlFor="figure-name-input">Nome da pessoa</label>
+              <label htmlFor="figure-name-input">Nome</label>
               <input
                 id="figure-name-input"
                 className="input"
-                placeholder="Ex.: Eric Pulgar ou Marcel"
+                placeholder="Ex.: Eric Pulgar · Marcel"
                 value={figureName}
                 onChange={(e) => setFigureName(e.target.value)}
               />
             </div>
             <div className="field">
-              <label htmlFor="figure-context-input">Contexto / atuação (opcional, ajuda a evitar homônimos)</label>
+              <label htmlFor="figure-context-input">Contexto (opcional)</label>
               <input
                 id="figure-context-input"
                 className="input"
-                placeholder="Ex.: jogador do Flamengo · Netolab / Felipe Neto"
+                placeholder="Ex.: Flamengo · Netolab / Felipe Neto"
                 value={figureContextHint}
                 onChange={(e) => setFigureContextHint(e.target.value)}
               />
             </div>
           </div>
-
           <div className="field">
-            <label htmlFor="figure-adaptation-input">
-              Adaptação ficcional para esta história (opcional)
-            </label>
+            <label htmlFor="figure-adaptation-input">Adaptação ficcional (opcional)</label>
             <input
               id="figure-adaptation-input"
               className="input"
-              placeholder='Ex.: "Na minha história, ele é um pouco mais reservado quando está apaixonado."'
+              placeholder='Ex.: "Na minha história ele é mais reservado quando se apaixona"'
               value={fictionalAdaptation}
               onChange={(e) => setFictionalAdaptation(e.target.value)}
             />
           </div>
-
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
-            <button
-              type="button"
-              id="research-person-btn"
-              className="btn btn-secondary"
-              disabled={!figureName.trim() || researchLoading}
-              onClick={handleResearchPerson}
-            >
-              <Search size={15} />
-              {researchLoading ? 'Pesquisando fontes públicas...' : 'Pesquisar em fontes públicas'}
-            </button>
-          </div>
+          <button
+            type="button"
+            id="research-person-btn"
+            className="btn btn-secondary btn-sm"
+            disabled={!figureName.trim() || researchLoading}
+            onClick={handleResearchPerson}
+          >
+            <Search size={14} />
+            {researchLoading ? 'Pesquisando...' : 'Pesquisar em fontes públicas'}
+          </button>
 
           {researchResult && (
             <div className="card-blush" style={{ marginTop: 12 }}>
               {researchResult.warning && (
-                <p style={{ margin: '0 0 12px', fontSize: '0.86rem', color: 'var(--accent-wine)' }}>
+                <p style={{ margin: '0 0 10px', fontSize: '0.84rem', color: 'var(--accent-wine)' }}>
                   {researchResult.warning}
                 </p>
               )}
-
-              {researchResult.candidates.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }}>
-                  {researchResult.candidates.map((cand) => (
-                    <div
-                      key={cand.id}
-                      className="card"
-                      style={{
-                        padding: 14,
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        gap: 12,
-                        alignItems: 'flex-start',
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <div style={{ flex: 1, minWidth: 220 }}>
-                        <strong style={{ color: 'var(--accent-wine)' }}>{cand.name}</strong>{' '}
-                        <span className="badge" style={{ marginLeft: 6 }}>
-                          {cand.sourceName}
-                        </span>
-                        <div style={{ fontSize: '0.8rem', color: 'var(--accent-soft-red)', marginTop: 3 }}>
-                          {cand.profession}
-                        </div>
-                        <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', margin: '6px 0 0' }}>
-                          {cand.summary}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => confirmCandidate(cand)}
-                      >
-                        <CheckCircle2 size={14} />
-                        Confirmar esta pessoa
-                      </button>
-                    </div>
-                  ))}
+              {researchResult.candidates.map((cand) => (
+                <div
+                  key={cand.id}
+                  className="card"
+                  style={{ padding: 12, marginBottom: 8, display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
+                >
+                  <div style={{ flex: '1 1 200px' }}>
+                    <strong>{cand.name}</strong>{' '}
+                    <span className="badge">{cand.sourceName}</span>
+                    <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', margin: '4px 0 0' }}>
+                      {cand.summary}
+                    </p>
+                  </div>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => confirmCandidate(cand)}>
+                    <CheckCircle2 size={14} /> Confirmar
+                  </button>
                 </div>
-              )}
-
-              <div style={{ borderTop: '1px solid var(--border-soft)', paddingTop: 12 }}>
-                <strong style={{ fontSize: '0.84rem', color: 'var(--accent-wine)' }}>
-                  Complementar ou cadastrar contexto conhecido manualmente (ótimo para criadores de conteúdo):
-                </strong>
-                <div className="grid-2" style={{ marginTop: 8 }}>
+              ))}
+              <div style={{ borderTop: '1px solid var(--border-soft)', paddingTop: 10, marginTop: 8 }}>
+                <div className="grid-2">
                   <input
                     className="input"
-                    placeholder="Atuação profissional (ex.: Criador / equipe Netolab)"
+                    placeholder="Atuação (ex.: equipe Netolab)"
                     value={manualProfession}
                     onChange={(e) => setManualProfession(e.target.value)}
                   />
                   <input
                     className="input"
-                    placeholder="Contexto público conhecido (ex.: trabalha com Felipe Neto na Netolab)"
+                    placeholder="Contexto conhecido"
                     value={manualPublicContext}
                     onChange={(e) => setManualPublicContext(e.target.value)}
                   />
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  style={{ marginTop: 10 }}
-                  onClick={addManualPublicFigure}
-                >
-                  Adicionar {figureName || 'pessoa'} com este contexto
+                <button type="button" className="btn btn-secondary btn-sm" style={{ marginTop: 8 }} onClick={addManualPublicFigure}>
+                  Adicionar {figureName || 'pessoa'} manualmente
                 </button>
               </div>
             </div>
@@ -486,12 +411,8 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
         </section>
       )}
 
-      {/* Conversa criativa com a IA */}
-      <section className="card" style={{ marginBottom: 24 }}>
-        <h2 className="section-heading">
-          <Wand2 size={18} />
-          Desenvolver Ideia em Conversa (Opcional)
-        </h2>
+      {/* ÚNICO ESPAÇO PRINCIPAL: Conte sua ideia + Conversar ou Começar direto */}
+      <section className="card" style={{ marginBottom: 16 }}>
         <div className="chat-transcript">
           {chatMessages.map((msg, idx) => (
             <div key={idx} className={`chat-bubble ${msg.role}`}>
@@ -499,165 +420,144 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
             </div>
           ))}
         </div>
+
         {chatError && <div className="banner banner-error">{chatError}</div>}
-        <div className="chat-input-row">
-          <textarea
-            className="textarea chat-textarea"
-            rows={4}
-            placeholder="Conte sua ideia com calma — pode escrever vários parágrafos e pular de linha..."
-            value={chatInput}
-            onChange={(e) => {
-              setChatInput(e.target.value);
-              e.target.style.height = 'auto';
-              e.target.style.height = `${Math.min(e.target.scrollHeight, 220)}px`;
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                handleSendChat();
-              }
-            }}
-          />
+
+        <textarea
+          id="story-premise-input"
+          className="textarea chat-textarea"
+          rows={4}
+          placeholder="Escreva sua ideia com calma — pode pular linhas e detalhar personagens, família, universo e romance..."
+          value={chatInput}
+          onChange={(e) => {
+            setChatInput(e.target.value);
+            e.target.style.height = 'auto';
+            e.target.style.height = `${Math.min(e.target.scrollHeight, 220)}px`;
+          }}
+        />
+
+        {characters.length > 0 && (
+          <div className="tag-list" style={{ marginTop: 10 }}>
+            {characters.map((c, idx) => (
+              <span key={idx} className="tag-chip">
+                {c.name}
+                <button
+                  type="button"
+                  onClick={() => setCharacters((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 14 }}>
           <button
             type="button"
-            className="btn btn-primary chat-send-btn"
+            className="btn btn-secondary"
+            style={{ flex: '1 1 150px' }}
             disabled={chatLoading || !chatInput.trim()}
             onClick={handleSendChat}
           >
             <Send size={15} />
-            {chatLoading ? '...' : 'Enviar'}
+            {chatLoading ? 'Respondendo…' : 'Conversar com IA'}
+          </button>
+
+          <button
+            id="submit-create-story-btn"
+            type="button"
+            className="btn btn-primary"
+            style={{ flex: '1.4 1 190px' }}
+            disabled={submitting}
+            onClick={handleCreateStory}
+          >
+            <Feather size={16} />
+            {submitting ? 'Criando…' : 'Começar História Agora'}
           </button>
         </div>
       </section>
 
-      {/* Ficha essencial (rápida e leve) */}
-      <form className="card" onSubmit={handleCreateStory}>
-        <h2 className="section-heading">
-          <Feather size={18} />
-          Detalhes Iniciais da História
-        </h2>
-
-        <div className="grid-2">
-          <div className="field">
-            <label htmlFor="story-title-input">Título (opcional — pode alterar depois)</label>
-            <input
-              id="story-title-input"
-              className="input"
-              placeholder="Digite um título ou deixe em branco"
-              value={title}
-              onChange={(e) => {
-                setTitle(e.target.value);
-                setManualTitleEdited(Boolean(e.target.value.trim()));
-              }}
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="story-universe-input">
-              {modality === 'existing_universe'
-                ? 'Universo de origem'
-                : modality === 'real_person'
-                  ? 'Ambientação'
-                  : 'Universo / Cenário'}
-            </label>
-            <input
-              id="story-universe-input"
-              className="input"
-              placeholder={
-                modality === 'existing_universe'
-                  ? 'Ex.: Harry Potter · Percy Jackson'
-                  : modality === 'real_person'
-                    ? 'Ex.: Rio de Janeiro contemporâneo'
-                    : 'Ex.: Lisboa contemporânea / Universo Original'
-              }
-              value={universeName}
-              onChange={(e) => {
-                setUniverseName(e.target.value);
-                setManualUniverseEdited(Boolean(e.target.value.trim()));
-              }}
-            />
-          </div>
-        </div>
-
-        <div className="field">
-          <label htmlFor="story-premise-input">Ideia inicial / Premissa</label>
-          <textarea
-            id="story-premise-input"
-            className="textarea"
-            placeholder="Descreva livremente o ponto de partida da história, o clima desejado ou os personagens principais..."
-            value={premise}
-            onChange={(e) => setPremise(e.target.value)}
-          />
-        </div>
-
-        {characters.length > 0 && (
-          <div style={{ marginBottom: 16 }}>
-            <label style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--accent-wine)' }}>
-              Personagens já vinculados ({characters.length})
-            </label>
-            <div className="tag-list" style={{ marginTop: 8 }}>
-              {characters.map((c, idx) => (
-                <span key={idx} className="tag-chip">
-                  {c.name} ({c.origin === 'pessoa_real' ? 'Ficção · Pessoa Real' : c.origin})
-                  <button
-                    type="button"
-                    onClick={() => setCharacters((prev) => prev.filter((_, i) => i !== idx))}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
+      {/* Detalhes opcionais recolhidos (título, universo, ritmo, POV) */}
+      <section className="card" style={{ padding: '14px 18px' }}>
         <button
           type="button"
-          className="btn btn-ghost btn-sm"
-          style={{ marginBottom: 14 }}
+          style={{
+            width: '100%',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            background: 'none',
+            border: 'none',
+            cursor: 'pointer',
+            padding: 0,
+            color: 'var(--accent-wine)',
+            fontWeight: 600,
+            fontSize: '0.9rem',
+          }}
           onClick={() => setShowOptionalSettings((v) => !v)}
         >
-          {showOptionalSettings
-            ? 'Ocultar configurações opcionais'
-            : 'Personalizar configurações opcionais (ritmo, POV, época, gênero)'}
+          <span>
+            Personalizar título, universo e ritmo (opcional)
+            {title ? ` · "${title}"` : ''}
+          </span>
+          {showOptionalSettings ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
         </button>
 
         {showOptionalSettings && (
-          <div className="card-blush" style={{ marginBottom: 16 }}>
+          <div style={{ marginTop: 16 }}>
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="story-title-input">Título da história</label>
+                <input
+                  id="story-title-input"
+                  className="input"
+                  placeholder="Pode deixar em branco ou alterar depois"
+                  value={title}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    setManualTitleEdited(Boolean(e.target.value.trim()));
+                  }}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="story-universe-input">
+                  {modality === 'existing_universe'
+                    ? 'Universo de origem'
+                    : modality === 'real_person'
+                      ? 'Ambientação'
+                      : 'Cenário / Universo'}
+                </label>
+                <input
+                  id="story-universe-input"
+                  className="input"
+                  placeholder={
+                    modality === 'existing_universe'
+                      ? 'Ex.: Harry Potter · Percy Jackson'
+                      : 'Ex.: Rio de Janeiro · Universo Original'
+                  }
+                  value={universeName}
+                  onChange={(e) => {
+                    setUniverseName(e.target.value);
+                    setManualUniverseEdited(Boolean(e.target.value.trim()));
+                  }}
+                />
+              </div>
+            </div>
+
             <div className="grid-3">
               <div className="field">
-                <label>Gênero principal</label>
-                <input
-                  className="input"
-                  value={genre}
-                  onChange={(e) => setGenre(e.target.value)}
-                />
+                <label>Gênero</label>
+                <input className="input" value={genre} onChange={(e) => setGenre(e.target.value)} />
               </div>
               <div className="field">
-                <label>Dinâmica de romance</label>
-                <input
-                  className="input"
-                  value={romanceSubgenre}
-                  onChange={(e) => setRomanceSubgenre(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label>Época / Período</label>
-                <input
-                  className="input"
-                  placeholder="Ex.: 5 anos após a Guerra"
-                  value={universeEra}
-                  onChange={(e) => setUniverseEra(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label>Ritmo narrativo</label>
+                <label>Ritmo</label>
                 <select
                   className="select"
                   value={pacing}
                   onChange={(e) => setPacing(e.target.value as StoryPacing)}
                 >
-                  <option value="lento_detalhado">Lento e detalhado (padrão)</option>
+                  <option value="lento_detalhado">Lento e detalhado</option>
                   <option value="equilibrado">Equilibrado</option>
                   <option value="dinamico">Dinâmico</option>
                 </select>
@@ -669,19 +569,27 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
                   value={pov}
                   onChange={(e) => setPov(e.target.value as PointOfView)}
                 >
-                  <option value="terceira_pessoa_limitada">Terceira pessoa limitada</option>
-                  <option value="primeira_pessoa">Primeira pessoa</option>
-                  <option value="terceira_pessoa_onisciente">Terceira pessoa onisciente</option>
-                  <option value="alternado">Alternado entre protagonistas</option>
+                  <option value="terceira_pessoa_limitada">3ª pessoa limitada</option>
+                  <option value="primeira_pessoa">1ª pessoa</option>
+                  <option value="terceira_pessoa_onisciente">3ª pessoa onisciente</option>
+                  <option value="alternado">Alternado</option>
                 </select>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label>Época / Período</label>
+                <input
+                  className="input"
+                  placeholder="Opcional"
+                  value={universeEra}
+                  onChange={(e) => setUniverseEra(e.target.value)}
+                />
               </div>
               <div className="field">
                 <label>Classificação</label>
-                <select
-                  className="select"
-                  value={rating}
-                  onChange={(e) => setRating(e.target.value)}
-                >
+                <select className="select" value={rating} onChange={(e) => setRating(e.target.value)}>
                   <option value="Livre">Livre</option>
                   <option value="12+">12+</option>
                   <option value="14+">14+</option>
@@ -690,29 +598,18 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
                 </select>
               </div>
             </div>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.86rem' }}>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.85rem' }}>
               <input
                 type="checkbox"
                 checked={illustrationsEnabled}
                 onChange={(e) => setIllustrationsEnabled(e.target.checked)}
               />
-              Permitir sugestões opcionais de ilustrações 2D semi-realistas em momentos marcantes
+              Sugerir ilustrações 2D opcionais em momentos marcantes
             </label>
           </div>
         )}
-
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-          <button
-            id="submit-create-story-btn"
-            type="submit"
-            className="btn btn-primary"
-            disabled={submitting}
-          >
-            <Feather size={16} />
-            {submitting ? 'Criando história...' : 'Iniciar História no Estúdio'}
-          </button>
-        </div>
-      </form>
+      </section>
     </div>
   );
 };

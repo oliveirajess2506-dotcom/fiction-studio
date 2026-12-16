@@ -380,9 +380,26 @@ function parseJsonResponse<T>(raw: string): T {
     const firstBrace = cleaned.indexOf('{');
     const lastBrace = cleaned.lastIndexOf('}');
     if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+      const slice = cleaned.slice(firstBrace, lastBrace + 1);
+      try {
+        return JSON.parse(slice) as T;
+      } catch {
+        // Fallback: se o JSON veio levemente quebrado mas contém "content" de capítulo, extrai com segurança
+        const titleMatch = slice.match(/"title"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/);
+        const contentMatch = slice.match(/"content"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"[a-zA-Z_]+"\s*:|\})/);
+        if (contentMatch?.[1]) {
+          const decodedContent = contentMatch[1]
+            .replace(/\\n/g, '\n')
+            .replace(/\\"/g, '"')
+            .replace(/\\\\/g, '\\');
+          const decodedTitle = titleMatch?.[1]
+            ? titleMatch[1].replace(/\\"/g, '"')
+            : 'Novo Capítulo';
+          return { title: decodedTitle, content: decodedContent } as T;
+        }
+      }
     }
-    throw new Error('A resposta da IA não veio no formato JSON estruturado esperado.');
+    throw new Error('A resposta da IA veio incompleta. Toque em tentar novamente.');
   }
 }
 

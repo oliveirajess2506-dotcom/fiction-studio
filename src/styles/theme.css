@@ -1376,6 +1376,69 @@ a {
   line-height: 1.58;
 }
 
+/* Seletor compacto de modalidade (3 abas limpas em 1 linha) */
+.segmented-modality {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px;
+  background: var(--bg-blush-soft);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-pill);
+  margin-bottom: 18px;
+}
+
+.segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.segmented-btn.active {
+  background: linear-gradient(135deg, #A80001 0%, #650002 100%);
+  color: #FAF6F5;
+  box-shadow: 0 4px 12px -2px rgba(101, 0, 2, 0.36);
+}
+
+/* Barra compacta de leitura estilo e-book */
+.reader-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+}
+
+.reader-chapter-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.reader-chapter-select {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  font-size: 0.86rem;
+}
+
 /* Toast */
 .toast-container {
   position: fixed;

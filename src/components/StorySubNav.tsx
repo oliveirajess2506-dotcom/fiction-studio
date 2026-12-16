@@ -10,50 +10,25 @@ interface Props {
   onSelectTab: (tab: StoryTab) => void;
 }
 
-const MODALITY_LABELS: Record<Story['modality'], string> = {
-  existing_universe: 'Universo Existente',
-  real_person: 'Ficção com Pessoa Real',
-  original: 'História Original',
-};
-
 export const StorySubNav: React.FC<Props> = ({ story, activeTab, onSelectTab }) => {
   const tabs: Array<{ id: StoryTab; label: string; icon: React.ReactNode }> = [
     { id: 'reading', label: 'Leitura', icon: <BookOpen size={15} /> },
-    { id: 'notebook', label: 'Caderno da História', icon: <BookMarked size={15} /> },
+    { id: 'notebook', label: 'Caderno', icon: <BookMarked size={15} /> },
     { id: 'characters', label: 'Personagens', icon: <Users size={15} /> },
     { id: 'gallery', label: 'Galeria', icon: <ImageIcon size={15} /> },
-    { id: 'finalize', label: 'Finalizar Livro', icon: <FileOutput size={15} /> },
+    { id: 'finalize', label: 'Exportar Livro', icon: <FileOutput size={15} /> },
   ];
 
   return (
-    <div style={{ marginBottom: 22 }}>
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 10,
-          marginBottom: 12,
-        }}
-      >
-        <div>
-          <div className="page-kicker">
-            {MODALITY_LABELS[story.modality]} · {story.universeName || 'Universo Original'}
-          </div>
-          <h1 className="page-title" style={{ fontSize: 'clamp(1.55rem, 2.8vw, 2.1rem)' }}>
-            {story.title}
-          </h1>
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ marginBottom: 10 }}>
+        <div className="page-kicker">
+          {story.universeName || 'Universo Original'}
+          {story.isFictionDisclaimer ? ' · Ficção' : ''}
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {story.isFictionDisclaimer && (
-            <span className="badge badge-lock">Obra de Ficção</span>
-          )}
-          <span className="badge">{story.currentStoryDate || 'Dia 1'}</span>
-          <span className="badge badge-accent">
-            {story.chapterCount} {story.chapterCount === 1 ? 'capítulo' : 'capítulos'}
-          </span>
-        </div>
+        <h1 className="page-title" style={{ fontSize: 'clamp(1.55rem, 3.8vw, 2.05rem)' }}>
+          {story.title}
+        </h1>
       </div>
 
       <div className="story-tabs-strip" role="tablist" aria-label="Áreas da história">

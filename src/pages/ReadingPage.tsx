@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Edit3,
   Feather,
@@ -9,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -41,11 +44,24 @@ export const ReadingPage: React.FC<Props> = ({
   const [activeChapterId, setActiveChapterId] = useState<string>(
     story.chapters[story.chapters.length - 1]?.id || ''
   );
-  const currentChapter: Chapter | undefined =
-    story.chapters.find((c) => c.id === activeChapterId) ||
-    story.chapters[story.chapters.length - 1];
+  const chapterTopRef = useRef<HTMLDivElement | null>(null);
+
+  // Sincroniza quando um novo capítulo chega ou quando troca de história
+  useEffect(() => {
+    if (!story.chapters.some((c) => c.id === activeChapterId)) {
+      setActiveChapterId(story.chapters[story.chapters.length - 1]?.id || '');
+    }
+  }, [story.id, story.chapters, activeChapterId]);
+
+  const currentIndex = story.chapters.findIndex((c) => c.id === activeChapterId);
+  const resolvedIndex = currentIndex >= 0 ? currentIndex : story.chapters.length - 1;
+  const currentChapter: Chapter | undefined = story.chapters[resolvedIndex];
+
+  // Menu recolhível de ferramentas do capítulo (mantém a leitura limpa!)
+  const [showChapterTools, setShowChapterTools] = useState(false);
 
   // Direção criativa para o próximo capítulo
+  const [showAdvancedDirection, setShowAdvancedDirection] = useState(false);
   const [directionKind, setDirectionKind] = useState<DirectionKind>('direcao');
   const [directionText, setDirectionText] = useState('');
   const [selectedChoiceKey, setSelectedChoiceKey] = useState<'A' | 'B' | 'C' | 'D' | null>(null);
@@ -78,6 +94,14 @@ export const ReadingPage: React.FC<Props> = ({
 
   const [generatingIllust, setGeneratingIllust] = useState(false);
 
+  const goToChapter = (chapterId: string) => {
+    setActiveChapterId(chapterId);
+    setSelectedChoiceKey(null);
+    setFreeChoiceText('');
+    setErrorBanner(null);
+    chapterTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   const handleChangePacing = async (pacing: StoryPacing) => {
     try {
       await api.updateStory(story.id, { pacing });
@@ -100,6 +124,7 @@ export const ReadingPage: React.FC<Props> = ({
   };
 
   const handleGenerateNextChapter = async () => {
+    if (generating) return;
     setGenerating(true);
     setErrorBanner(null);
 
@@ -142,17 +167,19 @@ export const ReadingPage: React.FC<Props> = ({
       setShowTimeSkip(false);
       setTimeSkipInput('');
       setTimeSkipValidation(null);
-      onNotify(
-        `Capítulo ${res.chapter.chapterNumber} escrito com ${res.model} (${res.tokensUsed} tokens).`
-      );
+      onNotify(`Capítulo ${res.chapter.chapterNumber} pronto!`);
+      setTimeout(() => {
+        chapterTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
     } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Não foi possível gerar o próximo capítulo.';
       if (err instanceof ApiError && err.code === 'AI_NOT_CONFIGURED') {
-        setErrorBanner({ msg: err.message, needsSetup: true });
+        setErrorBanner({ msg, needsSetup: true });
       } else {
-        setErrorBanner({
-          msg: err instanceof Error ? err.message : 'Erro ao gerar próximo capítulo.',
-        });
+        setErrorBanner({ msg });
       }
+      onNotify(msg);
     } finally {
       setGenerating(false);
     }
@@ -172,6 +199,7 @@ export const ReadingPage: React.FC<Props> = ({
       setManualTitle('');
       setManualContent('');
       setManualNewOpen(false);
+      setShowChapterTools(false);
       onNotify(`Capítulo ${ch.chapterNumber} salvo na história.`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao salvar capítulo.');
@@ -190,15 +218,15 @@ export const ReadingPage: React.FC<Props> = ({
       await onRefresh();
       setRewriteOpen(false);
       setRewriteInstruction('');
-      onNotify(
-        `Nova versão (v${res.chapter.activeVersion.versionNumber}) criada e ativada. A versão anterior foi preservada.`
-      );
+      setShowChapterTools(false);
+      onNotify(`Nova versão (v${res.chapter.activeVersion.versionNumber}) criada!`);
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'AI_NOT_CONFIGURED') {
-        setErrorBanner({ msg: err.message, needsSetup: true });
-      } else {
-        setErrorBanner({ msg: err instanceof Error ? err.message : 'Erro ao reescrever capítulo.' });
-      }
+      const msg = err instanceof Error ? err.message : 'Erro ao reescrever capítulo.';
+      setErrorBanner({
+        msg,
+        needsSetup: err instanceof ApiError && err.code === 'AI_NOT_CONFIGURED',
+      });
+      onNotify(msg);
     } finally {
       setRewriting(false);
     }
@@ -209,6 +237,7 @@ export const ReadingPage: React.FC<Props> = ({
     setEditTitle(currentChapter.activeVersion.title);
     setEditContent(currentChapter.activeVersion.content);
     setManualEditOpen(true);
+    setShowChapterTools(false);
   };
 
   const handleSaveManualEdit = async (asNewVersion: boolean) => {
@@ -228,7 +257,7 @@ export const ReadingPage: React.FC<Props> = ({
       }
       await onRefresh();
       setManualEditOpen(false);
-      onNotify(asNewVersion ? 'Nova versão manual criada e ativada.' : 'Capítulo atualizado.');
+      onNotify(asNewVersion ? 'Nova versão manual ativada.' : 'Capítulo atualizado.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao salvar edição.');
     }
@@ -240,21 +269,21 @@ export const ReadingPage: React.FC<Props> = ({
       status: 'aprovado',
     });
     await onRefresh();
-    onNotify('Capítulo marcado como aprovado para edição final.');
+    onNotify('Capítulo marcado como aprovado.');
   };
 
   const handleRestoreVersion = async (versionId: string) => {
     if (!currentChapter) return;
     await api.activateChapterVersion(story.id, currentChapter.id, versionId);
     await onRefresh();
-    onNotify('Versão restaurada como ativa e continuidade sincronizada.');
+    onNotify('Versão anterior restaurada.');
   };
 
   const handleDeleteChapter = async () => {
     if (!currentChapter) return;
     if (
       !window.confirm(
-        `Deseja realmente excluir o Capítulo ${currentChapter.chapterNumber} ("${currentChapter.activeVersion.title}")? Os demais capítulos serão preservados.`
+        `Deseja realmente excluir o Capítulo ${currentChapter.chapterNumber} ("${currentChapter.activeVersion.title}")?`
       )
     ) {
       return;
@@ -262,7 +291,8 @@ export const ReadingPage: React.FC<Props> = ({
     await api.deleteChapter(story.id, currentChapter.id);
     await onRefresh();
     setActiveChapterId('');
-    onNotify('Capítulo excluído com segurança.');
+    setShowVersionsDrawer(false);
+    onNotify('Capítulo excluído.');
   };
 
   const handleAcceptIllustrationSuggestion = async () => {
@@ -286,13 +316,9 @@ export const ReadingPage: React.FC<Props> = ({
         illustrationSuggestion: { ...sug, status: 'generated', illustrationId: ill.id },
       });
       await onRefresh();
-      onNotify('Ilustração da cena gerada e salva na Galeria!');
+      onNotify('Ilustração da cena salva na Galeria!');
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'IMAGE_PROVIDER_NOT_CONFIGURED') {
-        setErrorBanner({ msg: err.message, needsSetup: true });
-      } else {
-        onNotify(err instanceof Error ? err.message : 'Erro ao gerar ilustração.');
-      }
+      onNotify(err instanceof Error ? err.message : 'Erro ao gerar ilustração.');
     } finally {
       setGeneratingIllust(false);
     }
@@ -312,121 +338,146 @@ export const ReadingPage: React.FC<Props> = ({
     : [];
 
   return (
-    <div className="page-container reading-container">
+    <div className="page-container reading-container" ref={chapterTopRef}>
       <StorySubNav story={story} activeTab="reading" onSelectTab={onSelectTab} />
 
-      {/* Barra superior de controle literário */}
-      <div
-        className="card"
-        style={{
-          padding: '14px 18px',
-          marginBottom: 20,
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: 10,
-          alignItems: 'center',
-          justifyContent: 'space-between',
-        }}
-      >
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+      {/* Barra compacta e limpa de navegação de capítulos */}
+      <div className="reader-toolbar">
+        <div className="reader-chapter-nav">
+          <button
+            type="button"
+            className="topbar-icon-btn"
+            style={{ width: 34, height: 34 }}
+            disabled={resolvedIndex <= 0}
+            aria-label="Capítulo anterior"
+            onClick={() => {
+              if (resolvedIndex > 0) goToChapter(story.chapters[resolvedIndex - 1].id);
+            }}
+          >
+            <ChevronLeft size={16} />
+          </button>
+
           <select
             aria-label="Selecionar capítulo"
-            className="select"
-            style={{ width: 'auto', minWidth: 200 }}
+            className="select reader-chapter-select"
             value={currentChapter?.id || ''}
-            onChange={(e) => setActiveChapterId(e.target.value)}
+            onChange={(e) => goToChapter(e.target.value)}
           >
             {story.chapters.length === 0 ? (
-              <option value="">Nenhum capítulo escrito ainda</option>
+              <option value="">Começar Capítulo 1</option>
             ) : (
               story.chapters.map((ch) => (
                 <option key={ch.id} value={ch.id}>
-                  Cap. {ch.chapterNumber} — {ch.activeVersion.title} (v{ch.activeVersion.versionNumber})
+                  Cap. {ch.chapterNumber} — {ch.activeVersion.title}
                 </option>
               ))
             )}
           </select>
 
-          <select
-            aria-label="Ritmo narrativo"
-            className="select"
-            style={{ width: 'auto' }}
-            value={story.pacing}
-            onChange={(e) => handleChangePacing(e.target.value as StoryPacing)}
-          >
-            <option value="lento_detalhado">Ritmo: Lento e detalhado</option>
-            <option value="equilibrado">Ritmo: Equilibrado</option>
-            <option value="dinamico">Ritmo: Dinâmico</option>
-          </select>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {currentChapter && (
-            <>
-              <button
-                className="btn btn-secondary btn-sm"
-                onClick={() => setRewriteOpen((v) => !v)}
-              >
-                <RefreshCw size={14} />
-                Reescrever
-              </button>
-              <button className="btn btn-ghost btn-sm" onClick={openManualEdit}>
-                <Edit3 size={14} />
-                Editar
-              </button>
-              <button
-                className="btn btn-ghost btn-sm"
-                onClick={() => setShowVersionsDrawer((v) => !v)}
-              >
-                <History size={14} />
-                Versões ({currentChapter.versionCount})
-              </button>
-            </>
-          )}
           <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => setManualNewOpen((v) => !v)}
+            type="button"
+            className="topbar-icon-btn"
+            style={{ width: 34, height: 34 }}
+            disabled={resolvedIndex < 0 || resolvedIndex >= story.chapters.length - 1}
+            aria-label="Próximo capítulo"
+            onClick={() => {
+              if (resolvedIndex < story.chapters.length - 1) {
+                goToChapter(story.chapters[resolvedIndex + 1].id);
+              }
+            }}
           >
-            <Plus size={14} />
-            Escrever manualmente
+            <ChevronRight size={16} />
           </button>
         </div>
+
+        <button
+          type="button"
+          className={`btn btn-sm ${showChapterTools ? 'btn-wine' : 'btn-secondary'}`}
+          onClick={() => setShowChapterTools((v) => !v)}
+        >
+          <SlidersHorizontal size={14} />
+          Opções
+        </button>
       </div>
 
-      {errorBanner && (
-        <div className="banner banner-error">
-          <div>{errorBanner.msg}</div>
-          {errorBanner.needsSetup && (
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => onNavigate('/configuracoes')}
+      {/* Painel recolhível de Opções do Capítulo (aparece só quando a usuária pedir!) */}
+      {showChapterTools && (
+        <div className="card-blush" style={{ marginBottom: 18 }}>
+          <div className="field" style={{ marginBottom: 12 }}>
+            <label>Ritmo da escrita</label>
+            <select
+              className="select"
+              value={story.pacing}
+              onChange={(e) => handleChangePacing(e.target.value as StoryPacing)}
             >
-              Configurar API
+              <option value="lento_detalhado">Lento e detalhado (padrão literário)</option>
+              <option value="equilibrado">Equilibrado</option>
+              <option value="dinamico">Dinâmico</option>
+            </select>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {currentChapter && (
+              <>
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setRewriteOpen((v) => !v);
+                    setShowChapterTools(false);
+                  }}
+                >
+                  <RefreshCw size={14} />
+                  Reescrever capítulo
+                </button>
+                <button className="btn btn-secondary btn-sm" onClick={openManualEdit}>
+                  <Edit3 size={14} />
+                  Editar texto
+                </button>
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setShowVersionsDrawer((v) => !v);
+                    setShowChapterTools(false);
+                  }}
+                >
+                  <History size={14} />
+                  Versões ({currentChapter.versionCount})
+                </button>
+              </>
+            )}
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setManualNewOpen((v) => !v);
+                setShowChapterTools(false);
+              }}
+            >
+              <Plus size={14} />
+              Escrever manualmente
             </button>
-          )}
+          </div>
         </div>
       )}
 
-      {/* Modal/Drawer de Reescrita com IA */}
+      {/* Reescrita com IA */}
       {rewriteOpen && currentChapter && (
-        <div className="card-blush" style={{ marginBottom: 20 }}>
+        <div className="card-blush" style={{ marginBottom: 18 }}>
           <h3 style={{ margin: '0 0 8px', color: 'var(--accent-wine)', fontFamily: 'var(--font-display)' }}>
-            Reescrever Capítulo {currentChapter.chapterNumber} (cria nova versão e preserva histórico)
+            Reescrever Capítulo {currentChapter.chapterNumber}
           </h3>
           <textarea
             className="textarea"
-            placeholder='Ex.: "Quero que Ana fique mais reservada nessa conversa, sem criar um conflito brusco, e dê mais espaço para a cena com a amiga."'
+            placeholder="Descreva o que deseja mudar neste capítulo (a versão anterior continuará salva)..."
             value={rewriteInstruction}
             onChange={(e) => setRewriteInstruction(e.target.value)}
           />
-          <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+          <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
             <button
               className="btn btn-primary btn-sm"
               disabled={rewriting || !rewriteInstruction.trim()}
               onClick={handleRewriteAI}
             >
               <RefreshCw size={14} />
-              {rewriting ? 'Reescrevendo capítulo...' : 'Gerar nova versão com IA'}
+              {rewriting ? 'Reescrevendo...' : 'Reescrever com IA'}
             </button>
             <button className="btn btn-ghost btn-sm" onClick={() => setRewriteOpen(false)}>
               Cancelar
@@ -435,14 +486,14 @@ export const ReadingPage: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Edição manual do capítulo atual */}
+      {/* Edição manual */}
       {manualEditOpen && currentChapter && (
-        <div className="card" style={{ marginBottom: 20 }}>
+        <div className="card" style={{ marginBottom: 18 }}>
           <h3 style={{ margin: '0 0 12px', color: 'var(--accent-wine)', fontFamily: 'var(--font-display)' }}>
             Editar Capítulo {currentChapter.chapterNumber}
           </h3>
           <div className="field">
-            <label>Título do capítulo</label>
+            <label>Título</label>
             <input
               className="input"
               value={editTitle}
@@ -450,26 +501,20 @@ export const ReadingPage: React.FC<Props> = ({
             />
           </div>
           <div className="field">
-            <label>Texto literário</label>
+            <label>Texto</label>
             <textarea
               className="textarea"
-              style={{ minHeight: 260, fontFamily: 'var(--font-reading)' }}
+              style={{ minHeight: 240, fontFamily: 'var(--font-reading)' }}
               value={editContent}
               onChange={(e) => setEditContent(e.target.value)}
             />
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              className="btn btn-primary btn-sm"
-              onClick={() => handleSaveManualEdit(true)}
-            >
-              Salvar como nova versão (v{currentChapter.versionCount + 1})
+            <button className="btn btn-primary btn-sm" onClick={() => handleSaveManualEdit(true)}>
+              Salvar como nova versão
             </button>
-            <button
-              className="btn btn-secondary btn-sm"
-              onClick={() => handleSaveManualEdit(false)}
-            >
-              Atualizar versão ativa
+            <button className="btn btn-secondary btn-sm" onClick={() => handleSaveManualEdit(false)}>
+              Atualizar esta versão
             </button>
             <button className="btn btn-ghost btn-sm" onClick={() => setManualEditOpen(false)}>
               Cancelar
@@ -478,59 +523,42 @@ export const ReadingPage: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Painel de Histórico de Versões */}
+      {/* Histórico de Versões */}
       {showVersionsDrawer && currentChapter && (
-        <div className="card" style={{ marginBottom: 20 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+        <div className="card" style={{ marginBottom: 18 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
             <h3 style={{ margin: 0, fontFamily: 'var(--font-display)', color: 'var(--accent-wine)' }}>
-              Histórico de Versões — Capítulo {currentChapter.chapterNumber}
+              Versões — Capítulo {currentChapter.chapterNumber}
             </h3>
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-secondary btn-sm" onClick={handleApproveChapter}>
-                <Check size={14} />
-                Aprovar ativa
+                <Check size={14} /> Aprovar
               </button>
               <button className="btn btn-danger btn-sm" onClick={handleDeleteChapter}>
-                <Trash2 size={14} />
-                Excluir capítulo
+                <Trash2 size={14} /> Excluir
+              </button>
+              <button className="btn btn-ghost btn-sm" onClick={() => setShowVersionsDrawer(false)}>
+                <X size={14} />
               </button>
             </div>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {(currentChapter.versions || [currentChapter.activeVersion]).map((v) => (
               <div
                 key={v.id}
                 className="card-blush"
-                style={{
-                  padding: 12,
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 12,
-                  flexWrap: 'wrap',
-                }}
+                style={{ padding: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}
               >
                 <div>
-                  <strong>
-                    Versão {v.versionNumber} — {v.title}
-                  </strong>{' '}
-                  {v.isActive && <span className="badge badge-wine">Versão ativa</span>}
-                  <span className="badge" style={{ marginLeft: 6 }}>
-                    {v.status} · {v.wordCount} palavras
-                  </span>
-                  {v.rewriteInstruction && (
-                    <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 4 }}>
-                      Nota: {v.rewriteInstruction}
-                    </div>
-                  )}
+                  <strong>v{v.versionNumber} — {v.title}</strong>{' '}
+                  {v.isActive && <span className="badge badge-wine">Ativa</span>}
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                    {v.wordCount} palavras · {v.status}
+                  </div>
                 </div>
                 {!v.isActive && (
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => handleRestoreVersion(v.id)}
-                  >
-                    <RotateCcw size={14} />
-                    Restaurar esta versão
+                  <button className="btn btn-secondary btn-sm" onClick={() => handleRestoreVersion(v.id)}>
+                    <RotateCcw size={13} /> Restaurar
                   </button>
                 )}
               </div>
@@ -539,59 +567,47 @@ export const ReadingPage: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Criar capítulo manual */}
+      {/* Novo capítulo manual */}
       {manualNewOpen && (
-        <form className="card" style={{ marginBottom: 20 }} onSubmit={handleCreateManualChapter}>
+        <form className="card" style={{ marginBottom: 18 }} onSubmit={handleCreateManualChapter}>
           <h3 style={{ margin: '0 0 12px', fontFamily: 'var(--font-display)', color: 'var(--accent-wine)' }}>
-            Adicionar Capítulo Manualmente
+            Escrever Capítulo Manualmente
           </h3>
           <div className="field">
             <label>Título</label>
             <input
               className="input"
-              placeholder="Ex.: O Café na Rua das Flores"
               value={manualTitle}
               onChange={(e) => setManualTitle(e.target.value)}
               required
             />
           </div>
           <div className="field">
-            <label>Conteúdo do capítulo</label>
+            <label>Conteúdo</label>
             <textarea
               className="textarea"
-              style={{ minHeight: 200, fontFamily: 'var(--font-reading)' }}
-              placeholder="Escreva ou cole o texto do capítulo..."
+              style={{ minHeight: 180, fontFamily: 'var(--font-reading)' }}
               value={manualContent}
               onChange={(e) => setManualContent(e.target.value)}
               required
             />
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="submit" className="btn btn-primary btn-sm">
-              Salvar Capítulo
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setManualNewOpen(false)}
-            >
+            <button type="submit" className="btn btn-primary btn-sm">Salvar</button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setManualNewOpen(false)}>
               Cancelar
             </button>
           </div>
         </form>
       )}
 
-      {/* Área Literária do Capítulo */}
+      {/* LEITURA LIMPA DO CAPÍTULO */}
       {currentChapter ? (
         <article className="reading-paper">
           <div className="chapter-eyebrow">Capítulo {currentChapter.chapterNumber}</div>
           <h2 className="chapter-heading">{currentChapter.activeVersion.title}</h2>
           <div className="chapter-meta-bar">
             <span>{currentChapter.activeVersion.wordCount} palavras</span>
-            <span>·</span>
-            <span>Versão {currentChapter.activeVersion.versionNumber}</span>
-            <span>·</span>
-            <span>Status: {currentChapter.activeVersion.status}</span>
             {currentChapter.activeVersion.timelineLabel && (
               <>
                 <span>·</span>
@@ -601,20 +617,15 @@ export const ReadingPage: React.FC<Props> = ({
           </div>
 
           {chapterIllustrations.length > 0 && (
-            <div style={{ marginBottom: 28, textAlign: 'center' }}>
+            <div style={{ marginBottom: 24, textAlign: 'center' }}>
               {chapterIllustrations.map((ill) => (
-                <figure key={ill.id} style={{ margin: '0 0 18px' }}>
+                <figure key={ill.id} style={{ margin: '0 0 16px' }}>
                   <img
                     src={ill.imageUrl}
                     alt={ill.title}
-                    style={{
-                      maxWidth: '100%',
-                      maxHeight: 420,
-                      borderRadius: 14,
-                      border: '1px solid var(--border-soft)',
-                    }}
+                    style={{ maxWidth: '100%', maxHeight: 400, borderRadius: 14 }}
                   />
-                  <figcaption style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 6 }}>
+                  <figcaption style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 6 }}>
                     {ill.title}
                   </figcaption>
                 </figure>
@@ -633,39 +644,34 @@ export const ReadingPage: React.FC<Props> = ({
           </div>
         </article>
       ) : (
-        <div className="empty-state" style={{ marginBottom: 24 }}>
-          <Sparkles size={32} style={{ color: 'var(--accent-antique)' }} />
-          <h3>O primeiro capítulo aguarda sua direção</h3>
+        <div className="empty-state" style={{ marginBottom: 20 }}>
+          <Sparkles size={30} style={{ color: 'var(--accent-antique)' }} />
+          <h3>Pronta para começar a ler?</h3>
           <p>
-            Clique em &ldquo;Escrever Capítulo 1 com IA&rdquo; abaixo para que a escritora literária
-            comece a narrativa respeitando seu Perfil Literário, os Limites de Conteúdo e o Caderno
-            desta história.
+            Toque no botão abaixo para a escritora começar o <strong>Capítulo 1</strong> seguindo
+            exatamente a sua ideia.
           </p>
         </div>
       )}
 
-      {/* Sugestão opcional de Ilustração */}
+      {/* Sugestão opcional de ilustração */}
       {currentChapter?.activeVersion.illustrationSuggestion &&
         currentChapter.activeVersion.illustrationSuggestion.status === 'pending' && (
-          <div className="card-blush" style={{ marginBottom: 20 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+          <div className="card-blush" style={{ marginBottom: 18 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
               <div>
                 <span className="badge badge-accent" style={{ marginBottom: 6 }}>
-                  <ImageIcon size={12} /> Sugestão opcional de ilustração 2D
+                  <ImageIcon size={12} /> Ilustrar esta cena? (opcional)
                 </span>
                 <h3 style={{ margin: '4px 0', fontFamily: 'var(--font-display)', color: 'var(--accent-wine)' }}>
                   {currentChapter.activeVersion.illustrationSuggestion.title}
                 </h3>
-                <p style={{ margin: 0, fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
+                <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
                   {currentChapter.activeVersion.illustrationSuggestion.sceneSummary}
                 </p>
               </div>
-              <button
-                className="btn btn-ghost btn-sm"
-                title="Dispensar"
-                onClick={handleDismissIllustrationSuggestion}
-              >
-                <X size={15} />
+              <button className="btn btn-ghost btn-sm" onClick={handleDismissIllustrationSuggestion}>
+                <X size={14} />
               </button>
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
@@ -675,23 +681,20 @@ export const ReadingPage: React.FC<Props> = ({
                 onClick={handleAcceptIllustrationSuggestion}
               >
                 <ImageIcon size={14} />
-                {generatingIllust ? 'Pintando ilustração...' : 'Aceitar e gerar ilustração'}
+                {generatingIllust ? 'Pintando...' : 'Gerar ilustração 2D'}
               </button>
-              <button
-                className="btn btn-ghost btn-sm"
-                onClick={handleDismissIllustrationSuggestion}
-              >
-                Recusar e continuar leitura
+              <button className="btn btn-ghost btn-sm" onClick={handleDismissIllustrationSuggestion}>
+                Agora não
               </button>
             </div>
           </div>
         )}
 
-      {/* Escolhas Interativas do Capítulo */}
+      {/* Escolhas interativas (quando houver no final do capítulo) */}
       {currentChapter?.activeVersion.choicePrompt && (
         <section className="choice-card">
-          <div className="page-kicker">Decisão Narrativa</div>
-          <h3 style={{ margin: '4px 0 14px', fontFamily: 'var(--font-display)', fontSize: '1.45rem', color: 'var(--accent-wine)' }}>
+          <div className="page-kicker">Sua Decisão</div>
+          <h3 style={{ margin: '4px 0 12px', fontFamily: 'var(--font-display)', fontSize: '1.38rem', color: 'var(--accent-wine)' }}>
             {currentChapter.activeVersion.choicePrompt.question}
           </h3>
 
@@ -713,14 +716,14 @@ export const ReadingPage: React.FC<Props> = ({
             onClick={() => setSelectedChoiceKey('D')}
           >
             <span className="choice-letter">D</span>
-            <span>Quero escolher outra reação ou escrever livremente</span>
+            <span>Quero escolher outra reação livremente</span>
           </button>
 
           {selectedChoiceKey === 'D' && (
             <textarea
               className="textarea"
               style={{ marginTop: 8 }}
-              placeholder="Descreva livremente como você gostaria que a cena reagisse..."
+              placeholder="Escreva como gostaria que ela reagisse..."
               value={freeChoiceText}
               onChange={(e) => setFreeChoiceText(e.target.value)}
             />
@@ -728,132 +731,132 @@ export const ReadingPage: React.FC<Props> = ({
         </section>
       )}
 
-      {/* Direção Criativa da Usuária para o Próximo Capítulo */}
+      {/* CONTINUAR HISTÓRIA — SIMPLES, DIRETO E COM ERRO VISÍVEL NA HORA */}
       <section className="card">
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 10,
-            marginBottom: 12,
-          }}
-        >
-          <h3 style={{ margin: 0, fontFamily: 'var(--font-display)', fontSize: '1.4rem', color: 'var(--accent-wine)' }}>
-            Direção Criativa — Próximo Capítulo ({story.chapters.length + 1})
-          </h3>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowTimeSkip((v) => !v)}
-          >
-            <Clock size={14} />
-            {showTimeSkip ? 'Cancelar salto temporal' : 'Solicitar salto temporal'}
-          </button>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
-          {(
-            [
-              ['direcao', 'Direção narrativa'],
-              ['acontecimento', 'Acontecimento específico'],
-              ['correcao', 'Ajuste / Correção'],
-            ] as Array<[DirectionKind, string]>
-          ).map(([kind, label]) => (
-            <button
-              key={kind}
-              type="button"
-              className={`btn btn-sm ${directionKind === kind ? 'btn-wine' : 'btn-secondary'}`}
-              onClick={() => setDirectionKind(kind)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <h3 style={{ margin: '0 0 10px', fontFamily: 'var(--font-display)', fontSize: '1.4rem', color: 'var(--accent-wine)' }}>
+          {story.chapters.length === 0
+            ? 'Começar Capítulo 1'
+            : `Continuar — Capítulo ${story.chapters.length + 1}`}
+        </h3>
 
         <textarea
           className="textarea"
-          placeholder={
-            directionKind === 'direcao'
-              ? 'Opcional: dê uma direção suave sobre o rumo da história (ex.: "Quero que Ana fique um pouco afastada da profecia, sem perder quem ela é") ou deixe em branco para a IA conduzir naturalmente.'
-              : directionKind === 'acontecimento'
-                ? 'Descreva um acontecimento específico que deseja ver desenvolvido gradualmente no próximo capítulo...'
-                : 'Indique algo que precisa ser ajustado na continuidade sem reiniciar a história...'
-          }
+          style={{ minHeight: 82 }}
+          placeholder="Opcional: dê alguma ideia, acontecimento ou ajuste para o próximo capítulo — ou deixe em branco para a IA continuar naturalmente..."
           value={directionText}
           onChange={(e) => setDirectionText(e.target.value)}
         />
 
-        {showTimeSkip && (
+        <div style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setShowAdvancedDirection((v) => !v)}
+          >
+            {showAdvancedDirection ? 'Ocultar opções avançadas' : '+ Tipo de comando ou salto temporal'}
+          </button>
+        </div>
+
+        {showAdvancedDirection && (
           <div className="card-blush" style={{ marginTop: 12 }}>
-            <strong style={{ color: 'var(--accent-wine)', fontSize: '0.88rem' }}>
-              Controle de Cronologia — Validar Salto Temporal
-            </strong>
-            <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', margin: '4px 0 10px' }}>
-              Data atual na história: <strong>{story.currentStoryDate}</strong>. A plataforma
-              verifica automaticamente projetos, obras e prazos em andamento antes de saltar no tempo.
-            </p>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="input"
-                placeholder='Ex.: "Avançar 3 meses, obra chegando à fase final"'
-                value={timeSkipInput}
-                onChange={(e) => {
-                  setTimeSkipInput(e.target.value);
-                  setTimeSkipValidation(null);
-                }}
-              />
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleValidateSkip}
-              >
-                Verificar cronologia
-              </button>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+              {(
+                [
+                  ['direcao', 'Direção suave'],
+                  ['acontecimento', 'Acontecimento'],
+                  ['correcao', 'Correção'],
+                ] as Array<[DirectionKind, string]>
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className={`btn btn-sm ${directionKind === kind ? 'btn-wine' : 'btn-secondary'}`}
+                  onClick={() => setDirectionKind(kind)}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
-            {timeSkipValidation && (
-              <div style={{ marginTop: 10, fontSize: '0.84rem' }}>
-                {timeSkipValidation.warnings.map((w, i) => (
-                  <div key={i} style={{ color: 'var(--accent-wine)', marginBottom: 4 }}>
-                    • {w}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowTimeSkip((v) => !v)}
+            >
+              <Clock size={14} />
+              {showTimeSkip ? 'Cancelar salto temporal' : 'Avançar no tempo (salto temporal)'}
+            </button>
+
+            {showTimeSkip && (
+              <div style={{ marginTop: 10 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    className="input"
+                    style={{ flex: '1 1 200px' }}
+                    placeholder='Ex.: "Avançar 2 meses"'
+                    value={timeSkipInput}
+                    onChange={(e) => {
+                      setTimeSkipInput(e.target.value);
+                      setTimeSkipValidation(null);
+                    }}
+                  />
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleValidateSkip}>
+                    Validar cronologia
+                  </button>
+                </div>
+                {timeSkipValidation && (
+                  <div style={{ marginTop: 8, fontSize: '0.83rem' }}>
+                    {timeSkipValidation.warnings.map((w, i) => (
+                      <div key={i} style={{ color: 'var(--accent-wine)', marginBottom: 4 }}>
+                        • {w}
+                      </div>
+                    ))}
+                    {timeSkipValidation.requiresConfirmation && (
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                        <input
+                          type="checkbox"
+                          checked={timeSkipConfirmed}
+                          onChange={(e) => setTimeSkipConfirmed(e.target.checked)}
+                        />
+                        Confirmo este salto respeitando as etapas atuais.
+                      </label>
+                    )}
                   </div>
-                ))}
-                {timeSkipValidation.affectedProjects.map((p) => (
-                  <div key={p.projectId} style={{ color: 'var(--text-secondary)', marginBottom: 4 }}>
-                    <strong>{p.projectTitle}:</strong> {p.assessment}
-                  </div>
-                ))}
-                {timeSkipValidation.requiresConfirmation && (
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
-                    <input
-                      type="checkbox"
-                      checked={timeSkipConfirmed}
-                      onChange={(e) => setTimeSkipConfirmed(e.target.checked)}
-                    />
-                    Confirmo este avanço respeitando as etapas pendentes acima.
-                  </label>
                 )}
               </div>
             )}
           </div>
         )}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
+        {/* Erro sempre visível BEM AQUI perto do botão! */}
+        {errorBanner && (
+          <div className="banner banner-error" style={{ marginTop: 14, marginBottom: 0 }}>
+            <div>{errorBanner.msg}</div>
+            {errorBanner.needsSetup && (
+              <button className="btn btn-secondary btn-sm" onClick={() => onNavigate('/configuracoes')}>
+                Configurar IA
+              </button>
+            )}
+          </div>
+        )}
+
+        <div style={{ marginTop: 14 }}>
           <button
             id="generate-next-chapter-btn"
             className="btn btn-primary"
+            style={{ width: '100%', padding: '14px 20px', fontSize: '0.95rem' }}
             disabled={
               generating ||
               (showTimeSkip && Boolean(timeSkipValidation?.requiresConfirmation) && !timeSkipConfirmed)
             }
             onClick={handleGenerateNextChapter}
           >
-            <Feather size={16} />
+            <Feather size={17} />
             {generating
-              ? `Escrevendo Capítulo ${story.chapters.length + 1}...`
-              : `Escrever Capítulo ${story.chapters.length + 1} com IA`}
+              ? `Escrevendo Capítulo ${story.chapters.length + 1}… (pode levar ~20s)`
+              : story.chapters.length === 0
+                ? 'Escrever Capítulo 1 com IA'
+                : `Continuar para o Capítulo ${story.chapters.length + 1}`}
           </button>
         </div>
       </section>
