@@ -66,13 +66,20 @@ export function getSupabaseAnon(): SupabaseClient | null {
   return cachedAnonClient;
 }
 
+let lastSupabaseError = '';
+
 export async function ensureSupabaseBucket(): Promise<boolean> {
   const admin = getSupabaseAdmin();
   if (!admin) return false;
   if (bucketEnsured) return true;
 
   const bucket = getSupabaseBucketName();
-  const { data: buckets } = await admin.storage.listBuckets();
+  const { data: buckets, error: listError } = await admin.storage.listBuckets();
+  if (listError) {
+    lastSupabaseError = listError.message;
+    console.error('[Supabase Storage] Falha ao listar buckets:', listError.message);
+    return false;
+  }
   const exists = buckets?.some((b) => b.name === bucket);
   if (!exists) {
     const { error } = await admin.storage.createBucket(bucket, {
@@ -80,10 +87,12 @@ export async function ensureSupabaseBucket(): Promise<boolean> {
       fileSizeLimit: 52428800, // 50 MB
     });
     if (error && !error.message.toLowerCase().includes('already exists')) {
+      lastSupabaseError = error.message;
       console.error('[Supabase Storage] Falha ao criar bucket:', error.message);
       return false;
     }
   }
+  lastSupabaseError = '';
   bucketEnsured = true;
   return true;
 }
@@ -201,7 +210,9 @@ export async function checkSupabaseHealth(): Promise<{
       return {
         configured: true,
         connected: false,
-        message: 'Supabase configurado, mas não foi possível acessar o Storage. Verifique SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY.',
+        message: `Supabase configurado, mas o Storage retornou: ${
+          lastSupabaseError || 'erro ao acessar o bucket'
+        }. Verifique SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY.`,
       };
     }
     return {
