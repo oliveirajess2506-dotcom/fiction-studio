@@ -280,7 +280,11 @@ const AppShell: React.FC = () => {
   const renderSidebarNav = () => (
     <>
       <div className="brand-header">
-        <div className="brand-mark">FS</div>
+        <img
+          src="/icons/icon-192.png"
+          alt="Fiction Studio"
+          className="brand-logo-img"
+        />
         <div>
           <h2 className="brand-title">Fiction Studio</h2>
           <div className="brand-subtitle">Biblioteca Literária</div>
@@ -399,24 +403,27 @@ const AppShell: React.FC = () => {
 
       <div className="main-content">
         <header className="mobile-topbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }} onClick={() => go('/')}>
-            <div className="brand-mark" style={{ width: 32, height: 32, fontSize: '1.05rem' }}>
-              FS
-            </div>
-            <strong style={{ fontFamily: 'var(--font-display)', fontSize: '1.25rem', color: 'var(--accent-wine)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }} onClick={() => go('/')}>
+            <img
+              src="/icons/icon-192.png"
+              alt="Fiction Studio"
+              className="brand-logo-img"
+              style={{ width: 34, height: 34, borderRadius: 10 }}
+            />
+            <strong style={{ fontFamily: 'var(--font-display)', fontSize: '1.35rem', color: 'var(--accent-wine)', letterSpacing: '-0.01em' }}>
               Fiction Studio
             </strong>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button
-              className="btn btn-ghost btn-sm"
+              className="topbar-icon-btn"
               aria-label="Alternar tema"
               onClick={handleToggleTheme}
             >
               {user.theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
             </button>
             <button
-              className="btn btn-secondary btn-sm"
+              className="topbar-icon-btn"
               aria-label="Abrir menu"
               onClick={() => setMobileMenuOpen(true)}
             >
@@ -553,35 +560,35 @@ const AppShell: React.FC = () => {
             className={`mobile-nav-btn ${isPath('/') ? 'active' : ''}`}
             onClick={() => go('/')}
           >
-            <Home size={20} />
+            <span className="mobile-nav-icon-wrap"><Home size={19} /></span>
             <span>Início</span>
           </button>
           <button
             className={`mobile-nav-btn ${isPath('/biblioteca') ? 'active' : ''}`}
             onClick={() => go('/biblioteca')}
           >
-            <Library size={20} />
+            <span className="mobile-nav-icon-wrap"><Library size={19} /></span>
             <span>Biblioteca</span>
           </button>
           <button
             className={`mobile-nav-btn ${isPath('/criar') ? 'active' : ''}`}
             onClick={() => go('/criar')}
           >
-            <Feather size={20} />
+            <span className="mobile-nav-icon-wrap"><Feather size={19} /></span>
             <span>Criar</span>
           </button>
           <button
             className={`mobile-nav-btn ${isPath('/perfil-literario') ? 'active' : ''}`}
             onClick={() => go('/perfil-literario')}
           >
-            <Heart size={20} />
+            <span className="mobile-nav-icon-wrap"><Heart size={19} /></span>
             <span>Perfil</span>
           </button>
           <button
             className={`mobile-nav-btn ${mobileMenuOpen ? 'active' : ''}`}
             onClick={() => setMobileMenuOpen(true)}
           >
-            <Menu size={20} />
+            <span className="mobile-nav-icon-wrap"><Menu size={19} /></span>
             <span>Mais</span>
           </button>
         </nav>

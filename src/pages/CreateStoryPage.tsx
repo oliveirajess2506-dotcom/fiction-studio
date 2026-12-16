@@ -245,27 +245,29 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
         <div>
           <div className="page-kicker">Novo Projeto Literário</div>
           <h1 className="page-title">Criar História</h1>
+          <div className="editorial-divider" />
           <p className="page-subtitle">
-            Escolha a modalidade e comece a partir de uma ideia simples. Você nunca precisa
-            preencher um formulário longo para começar — a história se desenvolve organicamente.
+            Escolha a modalidade e comece a partir de uma ideia simples — o restante se constrói
+            com você ao longo da leitura.
           </p>
         </div>
       </header>
 
       {/* 3 Modalidades */}
-      <section className="grid-3" style={{ marginBottom: 24 }}>
+      <section className="modality-grid">
         <button
           type="button"
           id="modality-existing-universe"
           className={`modality-card ${modality === 'existing_universe' ? 'selected' : ''}`}
           onClick={() => setModality('existing_universe')}
         >
-          <BookMarked size={22} style={{ color: 'var(--accent-soft-red)' }} />
-          <h3>Universo Existente</h3>
-          <p>
-            Harry Potter, Percy Jackson, séries, filmes ou livros — separando Cânone, Alterações da
-            Fanfic e Criações Originais.
-          </p>
+          <span className="modality-icon-medallion">
+            <BookMarked size={19} />
+          </span>
+          <div>
+            <h3>Universo Existente</h3>
+            <p>Harry Potter, Percy Jackson, séries e livros — com Cânone e AU separados.</p>
+          </div>
         </button>
 
         <button
@@ -274,12 +276,13 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
           className={`modality-card ${modality === 'real_person' ? 'selected' : ''}`}
           onClick={() => setModality('real_person')}
         >
-          <UserCheck size={22} style={{ color: 'var(--accent-soft-red)' }} />
-          <h3>Pessoas Reais (Ficção)</h3>
-          <p>
-            Jogadores, criadores de conteúdo, artistas ou celebridades — com pesquisa pública,
-            confirmação de homônimos e adaptações ficcionais.
-          </p>
+          <span className="modality-icon-medallion">
+            <UserCheck size={19} />
+          </span>
+          <div>
+            <h3>Pessoas Reais</h3>
+            <p>Personalidades públicas em ficção com pesquisa real e adaptações.</p>
+          </div>
         </button>
 
         <button
@@ -288,12 +291,13 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
           className={`modality-card ${modality === 'original' ? 'selected' : ''}`}
           onClick={() => setModality('original')}
         >
-          <Sparkles size={22} style={{ color: 'var(--accent-soft-red)' }} />
-          <h3>Totalmente Original</h3>
-          <p>
-            Crie personagens inéditos e universos próprios — ex.: um escritor e uma bailarina — com
-            desenvolvimento conversacional e gradual.
-          </p>
+          <span className="modality-icon-medallion">
+            <Sparkles size={19} />
+          </span>
+          <div>
+            <h3>Totalmente Original</h3>
+            <p>Personagens inéditos e universos próprios construídos organicamente.</p>
+          </div>
         </button>
       </section>
 
@@ -453,7 +457,7 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
           ))}
         </div>
         {chatError && <div className="banner banner-error">{chatError}</div>}
-        <div style={{ display: 'flex', gap: 10 }}>
+        <div className="chat-input-row">
           <input
             className="input"
             placeholder="Conte sua ideia inicial..."
@@ -473,7 +477,7 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
             onClick={handleSendChat}
           >
             <Send size={15} />
-            {chatLoading ? 'Pensando...' : 'Conversar'}
+            {chatLoading ? '...' : 'Enviar'}
           </button>
         </div>
       </section>

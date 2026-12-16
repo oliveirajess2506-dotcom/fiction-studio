@@ -47,9 +47,10 @@ export const HomePage: React.FC<Props> = ({
         <div>
           <div className="page-kicker">Biblioteca particular</div>
           <h1 className="page-title">Olá, {user.displayName}</h1>
+          <div className="editorial-divider" />
           <p className="page-subtitle">
             Seu refúgio literário para criar, desenvolver e ler romances e fanfics com memória
-            independente, personagens profundos e acabamento editorial.
+            independente e acabamento editorial.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -176,8 +177,12 @@ export const HomePage: React.FC<Props> = ({
         </section>
       ) : (
         <section className="empty-state" style={{ marginBottom: 28 }}>
-          <Sparkles size={34} style={{ color: 'var(--accent-antique)' }} />
-          <h3>Sua estante particular está esperando a primeira história</h3>
+          <img
+            src="/icons/icon-192.png"
+            alt="Fiction Studio"
+            className="empty-state-emblem"
+          />
+          <h3>Sua estante particular aguarda a primeira história</h3>
           <p>
             Comece com uma ideia simples — uma fanfic em um universo que você ama, uma ficção com
             uma personalidade pública ou um romance totalmente original.
