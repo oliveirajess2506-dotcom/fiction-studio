@@ -1,15 +1,17 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Cloud,
   Cpu,
   Download,
+  HardDrive,
   Image as ImageIcon,
   LogIn,
   LogOut,
   Moon,
   Smartphone,
   Sun,
+  Upload,
   User as UserIcon,
 } from 'lucide-react';
 import type {
@@ -21,6 +23,11 @@ import type {
   User,
 } from '@shared/types';
 import { api } from '../services/api';
+import {
+  getDeviceVaultMeta,
+  saveDeviceVaultSnapshot,
+  type DeviceVaultMeta,
+} from '../services/deviceVault';
 
 interface Props {
   user: User;
@@ -29,6 +36,7 @@ interface Props {
   onInstallPwa: () => void;
   onUserUpdated: (user: User) => void;
   onProviderUpdated: (status: AIProviderStatus) => void;
+  onLibraryRestored: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -39,6 +47,7 @@ export const SettingsPage: React.FC<Props> = ({
   onInstallPwa,
   onUserUpdated,
   onProviderUpdated,
+  onLibraryRestored,
   onNotify,
 }) => {
   const [displayName, setDisplayName] = useState(user.displayName);
@@ -80,12 +89,39 @@ export const SettingsPage: React.FC<Props> = ({
     connected: boolean;
     message: string;
   } | null>(null);
+  const [vaultMeta, setVaultMeta] = useState<DeviceVaultMeta | null>(() => getDeviceVaultMeta());
+  const [importingBackup, setImportingBackup] = useState(false);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     api.getUsageSummary().then(setUsage).catch(() => {});
     api.getInterruptedJobs().then((r) => setJobs(r.jobs)).catch(() => {});
     api.getSupabaseHealth().then(setSupabaseHealth).catch(() => {});
   }, []);
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportingBackup(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const res = await api.restoreBackup(parsed);
+      await onLibraryRestored();
+      const meta = await saveDeviceVaultSnapshot();
+      if (meta) setVaultMeta(meta);
+      onNotify(
+        res.restoredStories > 0
+          ? `Backup importado! ${res.restoredStories} história(s) restaurada(s).`
+          : 'Backup importado com sucesso (todas as histórias já estavam presentes).'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Arquivo de backup inválido.');
+    } finally {
+      setImportingBackup(false);
+    }
+  };
 
   const handleSaveAppearance = async (patch: {
     displayName?: string;
@@ -94,6 +130,7 @@ export const SettingsPage: React.FC<Props> = ({
   }) => {
     const res = await api.updateMe(patch);
     onUserUpdated(res.user);
+    void saveDeviceVaultSnapshot();
     onNotify('Preferências de conta e aparência salvas.');
   };
 
@@ -456,6 +493,22 @@ export const SettingsPage: React.FC<Props> = ({
             <h2 className="section-heading">
               <Cloud size={18} /> Armazenamento, Supabase &amp; Backup
             </h2>
+            <div className="card-blush" style={{ marginBottom: 14, fontSize: '0.86rem' }}>
+              <span className="badge badge-wine" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <HardDrive size={12} /> Cofre Automático no Dispositivo Ativo
+              </span>
+              <p style={{ margin: '8px 0 0', color: 'var(--text-secondary)' }}>
+                Suas histórias e capítulos são salvos automaticamente neste aparelho. Mesmo que o
+                servidor entre em pausa ou reinicie, tudo é restaurado assim que você abrir o app.
+                {vaultMeta && (
+                  <>
+                    {' '}
+                    Última cópia: <strong>{vaultMeta.storyCount}</strong> história(s) e{' '}
+                    <strong>{vaultMeta.chapterCount}</strong> capítulo(s).
+                  </>
+                )}
+              </p>
+            </div>
             {supabaseHealth && (
               <div className="card-blush" style={{ marginBottom: 14, fontSize: '0.86rem' }}>
                 <span className={`badge ${supabaseHealth.connected ? 'badge-wine' : ''}`}>
@@ -466,9 +519,26 @@ export const SettingsPage: React.FC<Props> = ({
                 </p>
               </div>
             )}
-            <a href="/api/backup/export" className="btn btn-secondary btn-sm">
-              <Download size={14} /> Baixar Backup Completo (JSON)
-            </a>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <a href="/api/backup/export" className="btn btn-secondary btn-sm">
+                <Download size={14} /> Baixar Backup (JSON)
+              </a>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={importingBackup}
+                onClick={() => backupFileInputRef.current?.click()}
+              >
+                <Upload size={14} /> {importingBackup ? 'Importando...' : 'Importar Backup (JSON)'}
+              </button>
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept="application/json,.json"
+                style={{ display: 'none' }}
+                onChange={handleImportBackupFile}
+              />
+            </div>
           </section>
 
           <section className="card">

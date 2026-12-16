@@ -10,8 +10,14 @@ export function getSupabaseBucketName(): string {
   return process.env.SUPABASE_STORAGE_BUCKET?.trim() || 'fiction-studio-media';
 }
 
+function cleanEnv(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^["']|["']$/g, '').trim();
+  return trimmed || null;
+}
+
 function normalizeSupabaseUrl(): string | null {
-  const raw = process.env.SUPABASE_URL?.trim();
+  const raw = cleanEnv(process.env.SUPABASE_URL);
   if (!raw) return null;
   const candidate =
     !raw.startsWith('http://') && !raw.startsWith('https://') && raw.includes('.supabase.co')
@@ -29,12 +35,12 @@ function normalizeSupabaseUrl(): string | null {
 }
 
 export function isSupabaseConfigured(): boolean {
-  return Boolean(normalizeSupabaseUrl() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim());
+  return Boolean(normalizeSupabaseUrl() && cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY));
 }
 
 export function getSupabaseAdmin(): SupabaseClient | null {
   const url = normalizeSupabaseUrl();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const key = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
   if (!url || !key) return null;
   if (!cachedAdminClient) {
     try {
@@ -54,7 +60,7 @@ export function getSupabaseAdmin(): SupabaseClient | null {
 
 export function getSupabaseAnon(): SupabaseClient | null {
   const url = normalizeSupabaseUrl();
-  const anon = process.env.SUPABASE_ANON_KEY?.trim();
+  const anon = cleanEnv(process.env.SUPABASE_ANON_KEY);
   if (!url || !anon) return null;
   if (!cachedAnonClient) {
     try {
@@ -159,6 +165,7 @@ export async function restoreDatabaseFromSupabase(dbPath: string): Promise<boole
 
 let syncTimer: NodeJS.Timeout | null = null;
 let syncInFlight = false;
+let syncPending = false;
 
 export function scheduleDatabaseCloudSync(
   checkpointAndReadSnapshot: () => Buffer | null
@@ -166,12 +173,16 @@ export function scheduleDatabaseCloudSync(
   if (!isSupabaseConfigured()) return;
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(async () => {
-    if (syncInFlight) return;
+    if (syncInFlight) {
+      syncPending = true;
+      return;
+    }
     syncInFlight = true;
     try {
       const admin = getSupabaseAdmin();
       if (!admin) return;
-      await ensureSupabaseBucket();
+      const bucketOk = await ensureSupabaseBucket();
+      if (!bucketOk) return;
       const snapshot = checkpointAndReadSnapshot();
       if (!snapshot || snapshot.length < 100) return;
 
@@ -181,14 +192,19 @@ export function scheduleDatabaseCloudSync(
         upsert: true,
       });
       if (error) {
+        lastSupabaseError = error.message;
         console.error('[Supabase Cloud] Falha ao sincronizar banco:', error.message);
       }
     } catch (err) {
       console.error('[Supabase Cloud] Erro inesperado ao sincronizar:', err);
     } finally {
       syncInFlight = false;
+      if (syncPending) {
+        syncPending = false;
+        scheduleDatabaseCloudSync(checkpointAndReadSnapshot);
+      }
     }
-  }, 1500);
+  }, 400);
 }
 
 export async function checkSupabaseHealth(): Promise<{

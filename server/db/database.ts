@@ -1776,6 +1776,293 @@ export class FictionDatabase {
       stories,
     };
   }
+
+  public importUserBackup(
+    userId: string,
+    backup: {
+      user?: { displayName?: string; theme?: 'light' | 'dark'; fontScale?: number } | null;
+      literaryProfile?: Partial<LiteraryProfile>;
+      contentLimits?: Partial<ContentLimits>;
+      stories?: StoryDetail[];
+    }
+  ): { restoredStories: number } {
+    if (backup.user) {
+      this.updateUserPreferences(userId, {
+        displayName: backup.user.displayName,
+        theme: backup.user.theme,
+        fontScale: backup.user.fontScale,
+      });
+    }
+    if (backup.literaryProfile) {
+      this.updateLiteraryProfile(userId, backup.literaryProfile);
+    }
+    if (backup.contentLimits) {
+      this.updateContentLimits(userId, backup.contentLimits);
+    }
+
+    let restoredStories = 0;
+    const stories = Array.isArray(backup.stories) ? backup.stories : [];
+    for (const s of stories) {
+      if (!s?.id || !s?.title) continue;
+      const exists = this.db
+        .prepare('SELECT id FROM stories WHERE id = ? AND user_id = ?')
+        .get(s.id, userId);
+      if (exists) continue;
+
+      this.db
+        .prepare(
+          `INSERT INTO stories (
+            id, user_id, title, subtitle, author_name, modality, universe_name, universe_era,
+            genre, romance_subgenre, premise, status, pacing, pov, rating, illustrations_enabled,
+            is_fiction_disclaimer, is_favorite, cover_url, visual_style_reference_url, visual_style_notes,
+            current_story_date, relationship_timeline, progress_percent, last_read_at, last_chapter_number,
+            dedication, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          s.id,
+          userId,
+          s.title,
+          s.subtitle ?? '',
+          s.authorName ?? '',
+          s.modality || 'original',
+          s.universeName ?? 'Universo Original',
+          s.universeEra ?? '',
+          s.genre ?? 'Romance',
+          s.romanceSubgenre ?? 'Slow burn',
+          s.premise ?? '',
+          s.status ?? 'em_desenvolvimento',
+          s.pacing ?? 'lento_detalhado',
+          s.pov ?? 'terceira_pessoa_limitada',
+          s.rating ?? '16+',
+          s.illustrationsEnabled === false ? 0 : 1,
+          s.isFictionDisclaimer ? 1 : 0,
+          s.isFavorite ? 1 : 0,
+          s.coverUrl ?? null,
+          s.visualStyleReferenceUrl ?? null,
+          s.visualStyleNotes || DEFAULT_VISUAL_STYLE_GUIDE,
+          s.currentStoryDate ?? 'Dia 1',
+          s.relationshipTimeline ?? '',
+          s.progressPercent ?? 0,
+          s.lastReadAt ?? nowIso(),
+          s.lastChapterNumber ?? 0,
+          s.dedication ?? '',
+          s.createdAt || nowIso(),
+          s.updatedAt || nowIso()
+        );
+
+      for (const c of s.characters || []) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO characters (
+              id, story_id, user_id, name, role, origin, age, profession, universe_source,
+              public_context, fictional_adaptations, personality, backstory, family_relations,
+              friendships, romantic_dynamics, hobbies_and_interests, goals, fears_and_flaws,
+              current_state, visual_profile, portrait_url, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            c.id || uid(),
+            s.id,
+            userId,
+            c.name,
+            c.role || 'secundario',
+            c.origin || 'original',
+            c.age ?? '',
+            c.profession ?? '',
+            c.universeSource ?? '',
+            c.publicContext ?? '',
+            c.fictionalAdaptations ?? '',
+            c.personality ?? '',
+            c.backstory ?? '',
+            c.familyRelations ?? '',
+            c.friendships ?? '',
+            c.romanticDynamics ?? '',
+            c.hobbiesAndInterests ?? '',
+            c.goals ?? '',
+            c.fearsAndFlaws ?? '',
+            c.currentState ?? '',
+            JSON.stringify(c.visualProfile || {}),
+            c.portraitUrl ?? null,
+            c.createdAt || nowIso(),
+            c.updatedAt || nowIso()
+          );
+      }
+
+      for (const ch of s.chapters || []) {
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO chapters (id, story_id, user_id, chapter_number, active_version_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(
+            ch.id,
+            s.id,
+            userId,
+            ch.chapterNumber,
+            ch.activeVersionId,
+            ch.createdAt || nowIso(),
+            ch.updatedAt || nowIso()
+          );
+
+        const versions = ch.versions?.length ? ch.versions : ch.activeVersion ? [ch.activeVersion] : [];
+        for (const v of versions) {
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO chapter_versions (
+                id, chapter_id, story_id, user_id, version_number, title, content, word_count,
+                status, is_active, rewrite_instruction, direction_kind, choice_prompt,
+                illustration_suggestion, timeline_label, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              v.id,
+              ch.id,
+              s.id,
+              userId,
+              v.versionNumber,
+              v.title,
+              v.content,
+              v.wordCount ?? countWords(v.content),
+              v.status || 'rascunho',
+              v.isActive ? 1 : 0,
+              v.rewriteInstruction ?? null,
+              v.directionKind ?? null,
+              v.choicePrompt ? JSON.stringify(v.choicePrompt) : null,
+              v.illustrationSuggestion ? JSON.stringify(v.illustrationSuggestion) : null,
+              v.timelineLabel ?? null,
+              v.createdAt || nowIso(),
+              v.updatedAt || nowIso()
+            );
+        }
+      }
+
+      for (const m of s.memories || []) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO story_memory_entries (
+              id, story_id, user_id, layer, category, title, content, importance,
+              source_chapter_version_id, is_active, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            m.id || uid(),
+            s.id,
+            userId,
+            m.layer || 'criacao_original',
+            m.category || 'acontecimento',
+            m.title,
+            m.content,
+            m.importance || 'media',
+            m.sourceChapterVersionId ?? null,
+            m.isActive === false ? 0 : 1,
+            m.createdAt || nowIso(),
+            m.updatedAt || nowIso()
+          );
+      }
+
+      for (const t of s.timeline || []) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO timeline_events (
+              id, story_id, user_id, order_index, story_date_label, time_of_day,
+              elapsed_since_previous, title, description, character_ages_snapshot,
+              source_chapter_version_id, is_active, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            t.id || uid(),
+            s.id,
+            userId,
+            t.orderIndex ?? 0,
+            t.storyDateLabel,
+            t.timeOfDay ?? '',
+            t.elapsedSincePrevious ?? '',
+            t.title,
+            t.description ?? '',
+            t.characterAgesSnapshot ?? '',
+            t.sourceChapterVersionId ?? null,
+            t.isActive === false ? 0 : 1,
+            t.createdAt || nowIso()
+          );
+      }
+
+      for (const p of s.projects || []) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO story_project_stages (
+              id, story_id, user_id, owner_character_name, project_title, domain, current_stage,
+              completed_milestones, remaining_milestones, expected_duration_label,
+              last_updated_story_date, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            p.id || uid(),
+            s.id,
+            userId,
+            p.ownerCharacterName,
+            p.projectTitle,
+            p.domain || 'profissao',
+            p.currentStage,
+            JSON.stringify(p.completedMilestones || []),
+            JSON.stringify(p.remainingMilestones || []),
+            p.expectedDurationLabel ?? '',
+            p.lastUpdatedStoryDate ?? '',
+            p.updatedAt || nowIso()
+          );
+      }
+
+      for (const sub of s.subplots || []) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO subplots (
+              id, story_id, user_id, dimension, title, involved_characters, status,
+              summary, last_mentioned_chapter, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            sub.id || uid(),
+            s.id,
+            userId,
+            sub.dimension || 'rotina',
+            sub.title,
+            JSON.stringify(sub.involvedCharacters || []),
+            sub.status || 'ativa',
+            sub.summary ?? '',
+            sub.lastMentionedChapter ?? null,
+            sub.updatedAt || nowIso()
+          );
+      }
+
+      for (const ill of s.illustrations || []) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO illustrations (
+              id, story_id, user_id, chapter_id, character_id, type, title, prompt_used,
+              style_profile, character_visual_snapshot, image_url, is_cover, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            ill.id || uid(),
+            s.id,
+            userId,
+            ill.chapterId ?? null,
+            ill.characterId ?? null,
+            ill.type || 'cena_importante',
+            ill.title,
+            ill.promptUsed ?? '',
+            ill.styleProfile ?? '',
+            ill.characterVisualSnapshot ?? '',
+            ill.imageUrl,
+            ill.isCover ? 1 : 0,
+            ill.createdAt || nowIso()
+          );
+      }
+
+      restoredStories++;
+    }
+
+    return { restoredStories };
+  }
 }
 
 let singletonDb: FictionDatabase | null = null;

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Check, Feather, Plus } from 'lucide-react';
 import type { LiteraryProfile, PointOfView, StoryPacing } from '@shared/types';
 import { api } from '../services/api';
+import { saveDeviceVaultSnapshot } from '../services/deviceVault';
 
 interface Props {
   onNotify: (msg: string) => void;
@@ -60,6 +61,7 @@ export const LiteraryProfilePage: React.FC<Props> = ({ onNotify }) => {
         editorialNotes: profile.editorialNotes,
       });
       setProfile(updated);
+      void saveDeviceVaultSnapshot();
       onNotify('Meu Perfil Literário salvo! Será aplicado a todas as suas histórias sem misturar enredos.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao salvar perfil literário.');

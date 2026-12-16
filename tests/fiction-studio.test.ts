@@ -399,7 +399,28 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
     const reloadedDetail = db2.getStoryDetail(u1.id, s1.id)!;
     expect(reloadedDetail.chapters).toHaveLength(1);
     expect(reloadedDetail.chapters[0].activeVersion.content).toContain('Texto persistido permanentemente');
+
+    // Simula disco zerado (ex.: reinício de servidor) e restauração pelo backup do dispositivo
+    const backupSnapshot = db2.exportUserBackup(u1.id);
     db2.close();
+
+    const freshDbPath = path.join(tmpDir, 'fresh-after-sleep.db');
+    const db3 = new FictionDatabase(freshDbPath);
+    const u3 = db3.createUser('fresh@local', '123456', 'Leitora');
+    expect(db3.listStories(u3.id)).toHaveLength(0);
+
+    const firstRestore = db3.importUserBackup(u3.id, backupSnapshot as Parameters<FictionDatabase['importUserBackup']>[1]);
+    expect(firstRestore.restoredStories).toBe(1);
+    const secondRestore = db3.importUserBackup(u3.id, backupSnapshot as Parameters<FictionDatabase['importUserBackup']>[1]);
+    expect(secondRestore.restoredStories).toBe(0); // Idempotente, sem duplicar histórias
+
+    const restoredList = db3.listStories(u3.id);
+    expect(restoredList).toHaveLength(1);
+    expect(restoredList[0].title).toBe('História que Sobrevive ao Fechamento');
+    const restoredDetail = db3.getStoryDetail(u3.id, s1.id)!;
+    expect(restoredDetail.chapters).toHaveLength(1);
+    expect(restoredDetail.chapters[0].activeVersion.content).toContain('Texto persistido permanentemente');
+    db3.close();
   });
 
   it('Teste 9 — Exportação PDF e EPUB reais: arquivos válidos, apenas versão ativa, sem duplicatas nem interações de IA', async () => {

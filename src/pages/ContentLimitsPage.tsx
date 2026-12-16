@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Check, Lock, Plus, ShieldCheck } from 'lucide-react';
 import type { ContentLimits } from '@shared/types';
 import { api } from '../services/api';
+import { saveDeviceVaultSnapshot } from '../services/deviceVault';
 
 interface Props {
   onNotify: (msg: string) => void;
@@ -36,6 +37,7 @@ export const ContentLimitsPage: React.FC<Props> = ({ onNotify }) => {
         customForbiddenThemes: limits.customForbiddenThemes,
       });
       setLimits(updated);
+      void saveDeviceVaultSnapshot();
       onNotify('Limites de conteúdo salvos e aplicados a todas as gerações.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao salvar limites.');

@@ -20,6 +20,7 @@ import {
 import { BrowserRouter, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import type { AIProviderStatus, Story, StoryDetail, StoryStatus, User } from '@shared/types';
 import { api } from './services/api';
+import { saveDeviceVaultSnapshot, tryAutoRestoreFromDeviceVault } from './services/deviceVault';
 import { HomePage } from './pages/HomePage';
 import { LibraryPage } from './pages/LibraryPage';
 import { CreateStoryPage } from './pages/CreateStoryPage';
@@ -181,9 +182,12 @@ const AppShell: React.FC = () => {
     }, 4500);
   }, []);
 
-  const refreshLibrary = useCallback(async () => {
+  const refreshLibrary = useCallback(async (options?: { allowEmpty?: boolean }) => {
     const res = await api.listStories();
     setStories(res.stories);
+    if (res.stories.length > 0 || options?.allowEmpty) {
+      void saveDeviceVaultSnapshot({ allowEmpty: options?.allowEmpty });
+    }
   }, []);
 
   useEffect(() => {
@@ -198,15 +202,40 @@ const AppShell: React.FC = () => {
   useEffect(() => {
     (async () => {
       try {
-        const [{ user: me }, { stories: list }, status] = await Promise.all([
+        const [{ user: me }, { stories: initialList }, status] = await Promise.all([
           api.getMe(),
           api.listStories(),
           api.getProviderStatus(),
         ]);
-        setUser(me);
-        setStories(list);
+
+        let finalUser = me;
+        let finalStories = initialList;
+
+        // Se o servidor reiniciou com disco limpo (ex.: Render plano gratuito),
+        // restaura automaticamente a biblioteca salva no cofre deste dispositivo.
+        if (finalStories.length === 0) {
+          const restored = await tryAutoRestoreFromDeviceVault();
+          if (restored > 0) {
+            const [refreshedMe, refreshedList] = await Promise.all([
+              api.getMe(),
+              api.listStories(),
+            ]);
+            finalUser = refreshedMe.user;
+            finalStories = refreshedList.stories;
+            notify(
+              restored === 1
+                ? 'Sua história foi restaurada automaticamente neste dispositivo!'
+                : `${restored} histórias foram restauradas automaticamente neste dispositivo!`
+            );
+          }
+        } else {
+          void saveDeviceVaultSnapshot();
+        }
+
+        setUser(finalUser);
+        setStories(finalStories);
         setProviderStatus(status);
-        if (list.length > 0) setActiveStory(list[0]);
+        if (finalStories.length > 0) setActiveStory(finalStories[0]);
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Erro ao carregar dados iniciais.');
       }
@@ -228,6 +257,7 @@ const AppShell: React.FC = () => {
     const nextTheme = user.theme === 'light' ? 'dark' : 'light';
     const res = await api.updateMe({ theme: nextTheme });
     setUser(res.user);
+    void saveDeviceVaultSnapshot();
   };
 
   const handleInstallPwa = async () => {
@@ -265,7 +295,7 @@ const AppShell: React.FC = () => {
     }
     await api.deleteStory(story.id);
     if (activeStory?.id === story.id) setActiveStory(null);
-    await refreshLibrary();
+    await refreshLibrary({ allowEmpty: true });
     notify('História excluída.');
   };
 
@@ -547,6 +577,9 @@ const AppShell: React.FC = () => {
                   onInstallPwa={handleInstallPwa}
                   onUserUpdated={setUser}
                   onProviderUpdated={setProviderStatus}
+                  onLibraryRestored={async () => {
+                    await refreshLibrary();
+                  }}
                   onNotify={notify}
                 />
               }

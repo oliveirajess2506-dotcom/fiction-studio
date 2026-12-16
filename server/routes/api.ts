@@ -828,5 +828,18 @@ export function createApiRouter(db: FictionDatabase): express.Router {
     res.send(JSON.stringify(backup, null, 2));
   });
 
+  router.get('/backup/snapshot', (req: AuthenticatedRequest, res) => {
+    res.json(db.exportUserBackup(req.user!.id));
+  });
+
+  router.post('/backup/restore', (req: AuthenticatedRequest, res) => {
+    try {
+      const result = db.importUserBackup(req.user!.id, req.body || {});
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   return router;
 }

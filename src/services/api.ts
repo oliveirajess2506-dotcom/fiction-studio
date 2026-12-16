@@ -345,4 +345,10 @@ export const api = {
     request<{ configured: boolean; connected: boolean; message: string }>(
       '/api/settings/supabase-health'
     ),
+  getBackupSnapshot: () => request<Record<string, unknown>>('/api/backup/snapshot'),
+  restoreBackup: (backup: Record<string, unknown>) =>
+    request<{ ok: boolean; restoredStories: number }>('/api/backup/restore', {
+      method: 'POST',
+      body: JSON.stringify(backup),
+    }),
 };
