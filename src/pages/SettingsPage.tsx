@@ -50,7 +50,9 @@ export const SettingsPage: React.FC<Props> = ({
   const [activeProvider, setActiveProvider] = useState<AIProviderType>(
     providerStatus?.activeProvider || 'gemini'
   );
-  const [activeModel, setActiveModel] = useState(providerStatus?.activeModel || 'gemini-2.5-pro');
+  const [activeModel, setActiveModel] = useState(
+    providerStatus?.activeModel || 'gemini-3.8-flash'
+  );
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [openaiApiKey, setOpenaiApiKey] = useState('');
   const [anthropicApiKey, setAnthropicApiKey] = useState('');
@@ -66,7 +68,7 @@ export const SettingsPage: React.FC<Props> = ({
     providerStatus?.activeImageProvider || 'gemini'
   );
   const [activeImageModel, setActiveImageModel] = useState(
-    providerStatus?.activeImageModel || 'imagen-3.0-generate-002'
+    providerStatus?.activeImageModel || 'gemini-nano-banana-3'
   );
   const [tavilyApiKey, setTavilyApiKey] = useState('');
   const [serperApiKey, setSerperApiKey] = useState('');

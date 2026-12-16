@@ -46,17 +46,25 @@ export interface ResolvedProviderCredentials {
 }
 
 const DEFAULT_MODELS: Record<AIProviderType, string> = {
-  gemini: 'gemini-2.5-pro',
+  gemini: 'gemini-3.8-flash',
   openai: 'gpt-4.1',
   anthropic: 'claude-sonnet-4-20250514',
   custom: 'gpt-4o-mini',
 };
 
 const DEFAULT_IMAGE_MODELS: Record<ImageProviderType, string> = {
-  gemini: 'imagen-3.0-generate-002',
+  gemini: 'gemini-nano-banana-3',
   openai: 'gpt-image-1',
   custom: 'custom-image',
 };
+
+function normalizeGeminiTextModel(model: string): string {
+  const clean = model.trim();
+  if (!clean || clean === 'gemini-2.5-pro' || clean === 'gemini-1.5-pro' || clean === 'gemini-1.5-flash') {
+    return 'gemini-3.8-flash';
+  }
+  return clean;
+}
 
 export function resolveProviderCredentials(
   stored: StoredProviderConfig,
@@ -70,12 +78,13 @@ export function resolveProviderCredentials(
       case 'gemini':
         return {
           key: stored.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim() || '',
-          model:
+          model: normalizeGeminiTextModel(
             modelOverride ||
-            (target === stored.activeProvider ? stored.activeModel : '') ||
-            stored.geminiModel ||
-            process.env.GEMINI_MODEL ||
-            DEFAULT_MODELS.gemini,
+              (target === stored.activeProvider ? stored.activeModel : '') ||
+              stored.geminiModel ||
+              process.env.GEMINI_MODEL ||
+              DEFAULT_MODELS.gemini
+          ),
         };
       case 'openai':
         return {
@@ -195,9 +204,19 @@ export function getAIProviderStatus(db: FictionDatabase, userId: string): AIProv
     };
   };
 
+  const resolvedActiveModel =
+    stored.activeProvider === 'gemini'
+      ? normalizeGeminiTextModel(stored.activeModel || DEFAULT_MODELS.gemini)
+      : stored.activeModel || DEFAULT_MODELS[stored.activeProvider];
+  const resolvedImageModel =
+    stored.activeImageProvider === 'gemini' &&
+    (stored.activeImageModel || '').startsWith('imagen-')
+      ? DEFAULT_IMAGE_MODELS.gemini
+      : stored.activeImageModel || DEFAULT_IMAGE_MODELS[stored.activeImageProvider];
+
   return {
     activeProvider: stored.activeProvider,
-    activeModel: stored.activeModel || DEFAULT_MODELS[stored.activeProvider],
+    activeModel: resolvedActiveModel,
     configuredProviders: {
       gemini: checkText('gemini'),
       openai: checkText('openai'),
@@ -205,7 +224,7 @@ export function getAIProviderStatus(db: FictionDatabase, userId: string): AIProv
       custom: checkText('custom'),
     },
     activeImageProvider: stored.activeImageProvider,
-    activeImageModel: stored.activeImageModel || DEFAULT_IMAGE_MODELS[stored.activeImageProvider],
+    activeImageModel: resolvedImageModel,
     configuredImageProviders: {
       gemini: checkImage('gemini'),
       openai: checkImage('openai'),
@@ -287,8 +306,9 @@ async function callGemini(
 ): Promise<AICompletionResponse> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     creds.model
-  )}:generateContent?key=${encodeURIComponent(creds.apiKey)}`;
+  )}:generateContent`;
 
+  const isGemini3OrNewer = /^gemini-[34]/i.test(creds.model);
   const body: Record<string, unknown> = {
     systemInstruction: {
       parts: [{ text: req.systemPrompt }],
@@ -300,7 +320,7 @@ async function callGemini(
       },
     ],
     generationConfig: {
-      temperature: req.temperature ?? 0.85,
+      ...(isGemini3OrNewer ? {} : { temperature: req.temperature ?? 0.85 }),
       maxOutputTokens: req.maxTokens ?? 4096,
       ...(req.expectJson ? { responseMimeType: 'application/json' } : {}),
     },
@@ -308,7 +328,10 @@ async function callGemini(
 
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': creds.apiKey,
+    },
     body: JSON.stringify(body),
   });
 

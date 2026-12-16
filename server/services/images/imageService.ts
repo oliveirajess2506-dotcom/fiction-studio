@@ -142,19 +142,45 @@ export async function generateStoryIllustration(
   if (provider === 'gemini') {
     const apiKey = stored.geminiApiKey?.trim() || process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) throw new ImageProviderNotConfiguredError('gemini');
-    const model = stored.activeImageModel || process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
+    const rawModel =
+      stored.activeImageModel || process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-3';
+    const model = rawModel.startsWith('imagen-') ? 'gemini-nano-banana-3' : rawModel;
 
-    const aspectRatio = input.type === 'capa' ? '3:4' : input.type === 'retrato' ? '3:4' : '4:3';
+    const parts: Array<Record<string, unknown>> = [];
+    if (story.visualStyleReferenceUrl?.startsWith('/uploads/')) {
+      const refPath = path.join(getUploadsDir(), path.basename(story.visualStyleReferenceUrl));
+      if (fs.existsSync(refPath)) {
+        const refBuf = fs.readFileSync(refPath);
+        const refMime = refPath.endsWith('.jpg')
+          ? 'image/jpeg'
+          : refPath.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/png';
+        parts.push({
+          inlineData: {
+            mimeType: refMime,
+            data: refBuf.toString('base64'),
+          },
+        });
+      }
+    }
+    parts.push({ text: fullPrompt });
+
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
-    )}:predict?key=${encodeURIComponent(apiKey)}`;
+    )}:generateContent`;
 
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
       body: JSON.stringify({
-        instances: [{ prompt: fullPrompt }],
-        parameters: { sampleCount: 1, aspectRatio },
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          responseModalities: ['IMAGE', 'TEXT'],
+        },
       }),
     });
 
@@ -164,12 +190,18 @@ export async function generateStoryIllustration(
     }
 
     const data = (await res.json()) as {
-      predictions?: Array<{ bytesBase64Encoded?: string; mimeType?: string }>;
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }>;
+        };
+      }>;
     };
-    const b64 = data.predictions?.[0]?.bytesBase64Encoded;
+    const imagePart = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    const b64 = imagePart?.inlineData?.data;
     if (!b64) throw new Error('A API de imagem do Gemini não retornou dados de imagem.');
     imageBuffer = Buffer.from(b64, 'base64');
-    if (data.predictions?.[0]?.mimeType?.includes('jpeg')) ext = 'jpg';
+    if (imagePart?.inlineData?.mimeType?.includes('jpeg')) ext = 'jpg';
+    else if (imagePart?.inlineData?.mimeType?.includes('webp')) ext = 'webp';
   } else if (provider === 'openai') {
     const apiKey = stored.openaiApiKey?.trim() || process.env.OPENAI_API_KEY?.trim();
     if (!apiKey) throw new ImageProviderNotConfiguredError('openai');

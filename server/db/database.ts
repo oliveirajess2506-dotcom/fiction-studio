@@ -582,9 +582,9 @@ export class FictionDatabase {
       .get(userId) as { encrypted_config?: string } | undefined;
     const defaults: StoredProviderConfig = {
       activeProvider: (process.env.DEFAULT_AI_PROVIDER as AIProviderType) || 'gemini',
-      activeModel: process.env.GEMINI_MODEL || 'gemini-2.5-pro',
+      activeModel: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
       activeImageProvider: (process.env.DEFAULT_IMAGE_PROVIDER as ImageProviderType) || 'gemini',
-      activeImageModel: process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002',
+      activeImageModel: process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-3',
     };
     if (!row?.encrypted_config) return defaults;
     const decrypted = decryptSecret(row.encrypted_config);
