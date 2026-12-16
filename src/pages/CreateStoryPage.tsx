@@ -458,13 +458,18 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
         </div>
         {chatError && <div className="banner banner-error">{chatError}</div>}
         <div className="chat-input-row">
-          <input
-            className="input"
-            placeholder="Conte sua ideia inicial..."
+          <textarea
+            className="textarea chat-textarea"
+            rows={3}
+            placeholder="Conte sua ideia com calma — pode escrever vários parágrafos e pular de linha..."
             value={chatInput}
-            onChange={(e) => setChatInput(e.target.value)}
+            onChange={(e) => {
+              setChatInput(e.target.value);
+              e.target.style.height = 'auto';
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 200)}px`;
+            }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
                 handleSendChat();
               }
@@ -472,7 +477,7 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
           />
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-primary chat-send-btn"
             disabled={chatLoading || !chatInput.trim()}
             onClick={handleSendChat}
           >

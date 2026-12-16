@@ -1314,14 +1314,30 @@ a {
 
 .chat-input-row {
   display: flex;
+  align-items: flex-end;
   gap: 8px;
   width: 100%;
   min-width: 0;
 }
 
-.chat-input-row .input {
+.chat-input-row .input,
+.chat-textarea {
   flex: 1;
   min-width: 0;
+}
+
+.chat-textarea {
+  min-height: 76px;
+  max-height: 200px;
+  overflow-y: auto;
+  resize: none;
+  line-height: 1.55;
+}
+
+.chat-send-btn {
+  flex-shrink: 0;
+  height: 44px;
+  padding: 0 18px;
 }
 
 /* Empty State — Boutique Welcome Card */
