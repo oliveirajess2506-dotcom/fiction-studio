@@ -173,14 +173,14 @@ export const SettingsPage: React.FC<Props> = ({
                     className={`btn btn-sm ${user.theme === 'light' ? 'btn-primary' : 'btn-secondary'}`}
                     onClick={() => handleSaveAppearance({ theme: 'light' })}
                   >
-                    <Sun size={14} /> Tema Claro (Off-white &amp; Rosa)
+                    <Sun size={14} /> Claro (Creme &amp; Cereja)
                   </button>
                   <button
                     type="button"
                     className={`btn btn-sm ${user.theme === 'dark' ? 'btn-primary' : 'btn-secondary'}`}
                     onClick={() => handleSaveAppearance({ theme: 'dark' })}
                   >
-                    <Moon size={14} /> Tema Escuro Editorial
+                    <Moon size={14} /> Escuro (Veludo Vinho)
                   </button>
                 </div>
               </div>

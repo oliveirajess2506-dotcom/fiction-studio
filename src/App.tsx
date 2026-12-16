@@ -219,7 +219,7 @@ const AppShell: React.FC = () => {
     document.documentElement.style.setProperty('--reading-scale', String(user.fontScale || 1));
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute('content', user.theme === 'dark' ? '#181214' : '#FAF7F3');
+      metaTheme.setAttribute('content', user.theme === 'dark' ? '#240000' : '#400000');
     }
   }, [user]);
 
