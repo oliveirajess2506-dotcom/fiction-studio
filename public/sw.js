@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fiction-studio-v4';
+const CACHE_NAME = 'fiction-studio-v5';
 const APP_SHELL = ['/', '/index.html', '/offline.html', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {

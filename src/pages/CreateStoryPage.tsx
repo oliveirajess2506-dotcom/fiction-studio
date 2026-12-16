@@ -134,6 +134,9 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     onNotify('Referência de pessoa real adicionada com adaptações ficcionais.');
   };
 
+  const [manualTitleEdited, setManualTitleEdited] = useState(false);
+  const [manualUniverseEdited, setManualUniverseEdited] = useState(false);
+
   const handleSendChat = async () => {
     if (!chatInput.trim() || chatLoading) return;
     const nextMessages = [...chatMessages, { role: 'user' as const, content: chatInput.trim() }];
@@ -142,10 +145,13 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     setChatLoading(true);
     setChatError(null);
 
+    // Envia apenas a conversa real da usuária (sem a mensagem inicial de boas-vindas com exemplos)
+    const realConversation = nextMessages.slice(1);
+
     try {
       const res = await api.conversationalStorySetup({
         modality,
-        messages: nextMessages,
+        messages: realConversation,
         selectedPublicFigures: characters
           .filter((c) => c.origin === 'pessoa_real')
           .map((c) => ({
@@ -157,19 +163,21 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
 
       setChatMessages([...nextMessages, { role: 'assistant', content: res.reply }]);
       const d = res.extractedDraft;
-      if (d.title && !title) setTitle(d.title);
-      if (d.universeName && !universeName) setUniverseName(d.universeName);
-      if (d.universeEra && !universeEra) setUniverseEra(d.universeEra);
-      if (d.genre) setGenre(d.genre);
-      if (d.romanceSubgenre) setRomanceSubgenre(d.romanceSubgenre);
-      if (d.premise) setPremise(d.premise);
+      if (d.title?.trim() && !manualTitleEdited) setTitle(d.title.trim());
+      if (d.universeName?.trim() && !manualUniverseEdited) setUniverseName(d.universeName.trim());
+      if (d.universeEra?.trim()) setUniverseEra(d.universeEra.trim());
+      if (d.genre?.trim()) setGenre(d.genre.trim());
+      if (d.romanceSubgenre?.trim()) setRomanceSubgenre(d.romanceSubgenre.trim());
+      if (d.premise?.trim()) setPremise(d.premise.trim());
       if (d.suggestedCharacters?.length) {
         setCharacters((prev) => {
-          const existingNames = new Set(prev.map((p) => p.name.toLowerCase()));
+          // Mantém pessoas reais já confirmadas manualmente e substitui sugestões antigas pelas atuais
+          const confirmedReal = prev.filter((p) => p.origin === 'pessoa_real' && p.publicContext);
+          const confirmedNames = new Set(confirmedReal.map((p) => p.name.toLowerCase()));
           const incoming = d.suggestedCharacters!
-            .filter((sc) => !existingNames.has(sc.name.toLowerCase()))
+            .filter((sc) => sc.name?.trim() && !confirmedNames.has(sc.name.toLowerCase()))
             .map((sc) => ({
-              name: sc.name,
+              name: sc.name.trim(),
               role: sc.role || 'secundario',
               origin: sc.origin || (modality === 'original' ? 'original' : 'canone'),
               profession: sc.profession || '',
@@ -177,15 +185,18 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
               publicContext: '',
               fictionalAdaptations: sc.fictionalAdaptations || '',
             }));
-          return [...prev, ...incoming];
+          return [...confirmedReal, ...incoming];
         });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao conversar com a editora IA.';
       setChatError(msg);
-      // Ainda aproveita a ideia escrita pela usuária na premissa para não perder nada!
-      if (!premise.trim()) {
-        setPremise(nextMessages[nextMessages.length - 1].content);
+      const userNotes = realConversation
+        .filter((m) => m.role === 'user')
+        .map((m) => m.content)
+        .join('\n\n');
+      if (userNotes) {
+        setPremise(userNotes);
       }
     } finally {
       setChatLoading(false);
@@ -194,9 +205,26 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
 
   const handleCreateStory = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Captura 100% do que a usuária escreveu no chat (inclusive se ainda houver texto digitado não enviado)
+    const userChatTexts = chatMessages
+      .slice(1)
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content.trim())
+      .filter(Boolean);
+    if (chatInput.trim()) {
+      userChatTexts.push(chatInput.trim());
+    }
+    const verbatimBriefing = userChatTexts.join('\n\n');
+
+    const finalPremise =
+      premise.trim() && verbatimBriefing && !premise.includes(verbatimBriefing.slice(0, 30))
+        ? `${premise.trim()}\n\nNotas exatas da usuária:\n${verbatimBriefing}`
+        : premise.trim() || verbatimBriefing;
+
     const finalTitle =
       title.trim() ||
-      (premise.trim() ? premise.trim().slice(0, 48) : '') ||
+      (finalPremise ? finalPremise.slice(0, 48) : '') ||
       (modality === 'existing_universe'
         ? `Nova Fanfic — ${universeName || 'Universo'}`
         : modality === 'real_person'
@@ -214,7 +242,8 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
         universeEra: universeEra.trim(),
         genre: genre.trim() || 'Romance',
         romanceSubgenre: romanceSubgenre.trim(),
-        premise: premise.trim(),
+        premise: finalPremise,
+        initialBriefing: verbatimBriefing || premise.trim(),
         pacing,
         pov,
         rating,
@@ -230,7 +259,7 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
           universeSource: modality === 'existing_universe' ? universeName : undefined,
         })),
       });
-      onNotify(`História "${created.title}" criada com caderno de memória independente!`);
+      onNotify(`História "${created.title}" criada seguindo exatamente a sua ideia!`);
       onStoryCreated(created.id);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao criar história.');
@@ -502,7 +531,10 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
               className="input"
               placeholder="Ex.: Depois das Cinzas de Hogwarts"
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => {
+                setTitle(e.target.value);
+                setManualTitleEdited(Boolean(e.target.value.trim()));
+              }}
               required
             />
           </div>
@@ -526,7 +558,10 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
                     : 'Ex.: Lisboa contemporânea / Universo Original'
               }
               value={universeName}
-              onChange={(e) => setUniverseName(e.target.value)}
+              onChange={(e) => {
+                setUniverseName(e.target.value);
+                setManualUniverseEdited(Boolean(e.target.value.trim()));
+              }}
             />
           </div>
         </div>

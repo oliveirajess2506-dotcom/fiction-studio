@@ -440,14 +440,39 @@ export async function generateNextChapter(
         : `TIPO DE COMANDO: DIREÇÃO NARRATIVA — Incorpore esta orientação preservando integralmente a personalidade dos personagens (sem exageros nem rupturas artificiais): "${input.userDirection}"`
     : 'TIPO DE COMANDO: CONTINUAÇÃO LIVRE — Conduza o próximo capítulo naturalmente mantendo a tensão emocional, o mundo vivo e a coerência com tudo que já aconteceu.';
 
+  const userBriefingMemories = detail.memories
+    .filter((m) => m.category === 'decisao_usuaria' || m.title.includes('Pedido Original'))
+    .map((m) => `- ${m.title}: ${m.content}`)
+    .join('\n');
+
+  const exactCharactersList =
+    detail.characters.length > 0
+      ? detail.characters
+          .map(
+            (c) =>
+              `- ${c.name} (${c.role}, ${c.origin}${c.profession ? `, ${c.profession}` : ''}${
+                c.personality ? ` — ${c.personality}` : ''
+              })`
+          )
+          .join('\n')
+      : '- Use exatamente os nomes mencionados na premissa da usuária.';
+
   const userPrompt = `Escreva o CAPÍTULO ${nextChapterNumber} de "${detail.title}".
+
+=== FIDELIDADE OBRIGATÓRIA AO PEDIDO DA USUÁRIA ===
+NUNCA invente uma história diferente, NUNCA troque os nomes dos personagens e NUNCA mude o universo pedido pela usuária.
+- Universo: ${detail.universeName || 'Conforme descrito na premissa'}${detail.universeEra ? ` (${detail.universeEra})` : ''}
+- Premissa exata da usuária: ${detail.premise || 'Seguir rigorosamente as instruções da usuária abaixo.'}
+- Personagens obrigatórios:
+${exactCharactersList}
+${userBriefingMemories ? `- Detalhes exatos pedidos pela usuária:\n${userBriefingMemories}` : ''}
 
 ${
   recentChapters.length > 0
     ? `ÚLTIMO(S) CAPÍTULO(S) ATIVO(S) PARA CONTINUIDADE IMEDIATA:\n${recentChapters
         .map((c) => `--- Capítulo ${c.chapterNumber}: ${c.activeVersion.title} ---\n${c.activeVersion.content.slice(-2400)}`)
         .join('\n\n')}`
-    : 'Este é o primeiro capítulo da história. Estabeleça atmosfera, voz narrativa, mundo vivo e a dinâmica inicial sem pressa.'
+    : 'Este é o primeiro capítulo da história. Estabeleça atmosfera, voz narrativa, mundo vivo e a dinâmica inicial sem pressa, seguindo 100% a premissa e os personagens acima.'
 }
 
 ${input.selectedChoiceText ? `ESCOLHA DA USUÁRIA NO FINAL DO CAPÍTULO ANTERIOR: "${input.selectedChoiceText}"` : ''}
@@ -808,32 +833,33 @@ export async function conversationalStoryAssistant(
   }
 
   const systemPrompt = `Você é a editora criativa do Fiction Studio ajudando a usuária a iniciar uma nova história de forma conversacional, acolhedora e objetiva.
-REGRAS:
+REGRAS DE FIDELIDADE ABSOLUTA:
+- NUNCA invente uma história diferente da que a usuária pediu, NUNCA troque nomes de personagens (ex.: se ela escreveu "Arya" ou "Alya", mantenha exatamente a grafia dela) e NUNCA assuma um universo famoso (como Game of Thrones, Harry Potter ou animes) sem a usuária confirmar — se ela mencionou apenas um nome, pergunte gentilmente se é personagem original ou de qual obra/universo.
 - Identifique tudo que a usuária já disse e pergunte SOMENTE o essencial (1 a 3 perguntas curtas e naturais). Nunca obrigue um formulário extenso.
 - Modalidade escolhida: ${input.modality}.
 - Preferências literárias já conhecidas da usuária: ${literaryProfile.romancePreferences.slice(0, 6).join(', ')}.
 - Respeite sempre os limites de conteúdo (zero abuso sexual).
-- Para pessoas reais: confirme que será tratado como ficção e ajude a registrar adaptações ficcionais sem focar apenas na profissão.
-- Para universos existentes: pergunte ou reconheça o período e distinga cânone, alterações e personagens originais.
-- Para histórias originais: sugira nomes, profissões, traços e mundo vivo de maneira orgânica.
+- Em "extractedDraft.premise", preserve FIELMENTE todos os fatos, nomes, relações e ideias que a usuária escreveu até agora — sem substituir nem inventar um enredo paralelo.
+- Em "extractedDraft.suggestedCharacters", inclua APENAS personagens realmente mencionados pela usuária ou explicitamente aprovados por ela na conversa.
+- Se a usuária ainda não definiu título ou universo, deixe string vazia "" em vez de inventar um universo errado.
 
 Retorne APENAS JSON válido:
 {
-  "reply": "Sua resposta conversacional curta, elegante e criativa em português do Brasil",
+  "reply": "Sua resposta conversacional curta, elegante e acolhedora em português do Brasil",
   "extractedDraft": {
-    "title": "Sugestão de título literário",
-    "universeName": "Nome do universo (ou 'Universo Original')",
+    "title": "Sugestão fiel de título ou string vazia se ainda cedo",
+    "universeName": "Nome exato do universo confirmado pela usuária (ou 'Universo Original' se modalidade original, ou '' se ainda indefinido)",
     "universeEra": "Época/período se mencionado",
     "genre": "Romance / Fantasia / Drama / etc.",
     "romanceSubgenre": "Slow burn / Friends to lovers / etc.",
-    "premise": "Premissa consolidada até o momento",
+    "premise": "Resumo fiel contendo TODOS os detalhes que a usuária informou até o momento",
     "suggestedCharacters": [
       {
-        "name": "Nome",
+        "name": "Nome exato citado pela usuária",
         "role": "protagonista | par_romantico | amigo | familia | colega | secundario",
         "origin": "canone | pessoa_real | original",
-        "profession": "Profissão",
-        "personality": "Traços principais",
+        "profession": "Profissão se citada",
+        "personality": "Traços citados pela usuária",
         "fictionalAdaptations": "Adaptações ficcionais se aplicável"
       }
     ],

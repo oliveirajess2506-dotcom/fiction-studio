@@ -252,6 +252,7 @@ export function createApiRouter(db: FictionDatabase): express.Router {
         illustrationsEnabled: z.boolean().optional(),
         currentStoryDate: z.string().optional(),
         visualStyleNotes: z.string().optional(),
+        initialBriefing: z.string().optional(),
         initialCharacters: z
           .array(
             z.object({
@@ -294,6 +295,16 @@ export function createApiRouter(db: FictionDatabase): express.Router {
           category: 'regra_universo',
           title: 'Premissa Inicial da História',
           content: body.premise.trim(),
+          importance: 'alta',
+        });
+      }
+
+      if (body.initialBriefing?.trim()) {
+        db.addMemory(req.user!.id, story.id, {
+          layer: body.modality === 'existing_universe' ? 'alteracao_fanfic' : 'criacao_original',
+          category: 'decisao_usuaria',
+          title: 'Pedido Original da Usuária',
+          content: body.initialBriefing.trim(),
           importance: 'alta',
         });
       }
