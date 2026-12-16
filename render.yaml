@@ -3,14 +3,12 @@ services:
     name: fiction-studio
     runtime: node
     plan: free
-    buildCommand: npm install && npm run build
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
-        value: 22.14.0
-      - key: NODE_ENV
-        value: production
+        value: "22"
       - key: SESSION_SECRET
         generateValue: true
       - key: DEFAULT_AI_PROVIDER
