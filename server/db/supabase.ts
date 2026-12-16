@@ -10,36 +10,58 @@ export function getSupabaseBucketName(): string {
   return process.env.SUPABASE_STORAGE_BUCKET?.trim() || 'fiction-studio-media';
 }
 
+function normalizeSupabaseUrl(): string | null {
+  const raw = process.env.SUPABASE_URL?.trim();
+  if (!raw) return null;
+  const candidate =
+    !raw.startsWith('http://') && !raw.startsWith('https://') && raw.includes('.supabase.co')
+      ? `https://${raw}`
+      : raw;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().replace(/\/+$/, '');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function isSupabaseConfigured(): boolean {
-  return Boolean(
-    process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
-  );
+  return Boolean(normalizeSupabaseUrl() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim());
 }
 
 export function getSupabaseAdmin(): SupabaseClient | null {
-  if (!isSupabaseConfigured()) return null;
+  const url = normalizeSupabaseUrl();
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !key) return null;
   if (!cachedAdminClient) {
-    cachedAdminClient = createClient(
-      process.env.SUPABASE_URL!.trim(),
-      process.env.SUPABASE_SERVICE_ROLE_KEY!.trim(),
-      {
+    try {
+      cachedAdminClient = createClient(url, key, {
         auth: {
           autoRefreshToken: false,
           persistSession: false,
         },
-      }
-    );
+      });
+    } catch (err) {
+      console.error('[Supabase] Falha ao inicializar cliente admin:', err);
+      return null;
+    }
   }
   return cachedAdminClient;
 }
 
 export function getSupabaseAnon(): SupabaseClient | null {
-  if (!process.env.SUPABASE_URL?.trim() || !process.env.SUPABASE_ANON_KEY?.trim()) return null;
+  const url = normalizeSupabaseUrl();
+  const anon = process.env.SUPABASE_ANON_KEY?.trim();
+  if (!url || !anon) return null;
   if (!cachedAnonClient) {
-    cachedAnonClient = createClient(
-      process.env.SUPABASE_URL.trim(),
-      process.env.SUPABASE_ANON_KEY.trim()
-    );
+    try {
+      cachedAnonClient = createClient(url, anon);
+    } catch {
+      return null;
+    }
   }
   return cachedAnonClient;
 }
