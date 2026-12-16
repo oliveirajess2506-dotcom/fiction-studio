@@ -65,7 +65,7 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     {
       role: 'assistant',
       content:
-        'Me conte sua ideia com suas próprias palavras — pode ser uma frase simples, como "Quero uma fanfic de Harry Potter, depois da guerra, com uma protagonista original" ou "Quero uma história sobre um escritor e uma bailarina". Eu identifico o que você já decidiu e pergunto apenas o necessário.',
+        'Me conte sua ideia livremente — pode escrever os nomes dos personagens, quem criou a protagonista, o universo, o clima do romance e tudo o que você já imaginou. Tudo o que você escrever aqui será preservado fielmente na sua história.',
     },
   ]);
   const [chatInput, setChatInput] = useState('');
@@ -145,8 +145,15 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
     setChatLoading(true);
     setChatError(null);
 
-    // Envia apenas a conversa real da usuária (sem a mensagem inicial de boas-vindas com exemplos)
+    // Envia apenas a conversa real da usuária (sem a mensagem inicial de boas-vindas)
     const realConversation = nextMessages.slice(1);
+    const allUserText = realConversation
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content)
+      .join('\n\n');
+    if (allUserText) {
+      setPremise(allUserText);
+    }
 
     try {
       const res = await api.conversationalStorySetup({
@@ -168,7 +175,14 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
       if (d.universeEra?.trim()) setUniverseEra(d.universeEra.trim());
       if (d.genre?.trim()) setGenre(d.genre.trim());
       if (d.romanceSubgenre?.trim()) setRomanceSubgenre(d.romanceSubgenre.trim());
-      if (d.premise?.trim()) setPremise(d.premise.trim());
+      // Mantém sempre o texto exato da usuária + resumo estruturado sem nunca sobrescrever detalhes dela
+      if (d.premise?.trim()) {
+        setPremise(
+          allUserText && !d.premise.toLowerCase().includes(allUserText.slice(0, 24).toLowerCase())
+            ? `${allUserText}\n\nResumo editorial: ${d.premise.trim()}`
+            : d.premise.trim()
+        );
+      }
       if (d.suggestedCharacters?.length) {
         setCharacters((prev) => {
           // Mantém pessoas reais já confirmadas manualmente e substitui sugestões antigas pelas atuais
@@ -489,13 +503,13 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
         <div className="chat-input-row">
           <textarea
             className="textarea chat-textarea"
-            rows={3}
+            rows={4}
             placeholder="Conte sua ideia com calma — pode escrever vários parágrafos e pular de linha..."
             value={chatInput}
             onChange={(e) => {
               setChatInput(e.target.value);
               e.target.style.height = 'auto';
-              e.target.style.height = `${Math.min(e.target.scrollHeight, 200)}px`;
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 220)}px`;
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -525,17 +539,16 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
 
         <div className="grid-2">
           <div className="field">
-            <label htmlFor="story-title-input">Título (pode alterar depois)</label>
+            <label htmlFor="story-title-input">Título (opcional — pode alterar depois)</label>
             <input
               id="story-title-input"
               className="input"
-              placeholder="Ex.: Depois das Cinzas de Hogwarts"
+              placeholder="Digite um título ou deixe em branco"
               value={title}
               onChange={(e) => {
                 setTitle(e.target.value);
                 setManualTitleEdited(Boolean(e.target.value.trim()));
               }}
-              required
             />
           </div>
 
