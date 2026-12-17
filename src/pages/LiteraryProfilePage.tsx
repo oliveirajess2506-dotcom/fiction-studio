@@ -220,7 +220,7 @@ export const LiteraryProfilePage: React.FC<Props> = ({ onNotify }) => {
               </select>
             </div>
             <div className="field">
-              <label>POV padrão do protagonista (ele) — ela narra sempre em 1ª pessoa</label>
+              <label>POV padrão do protagonista (ele) — ela em 1ª pessoa (sem alternância fixa)</label>
               <select
                 className="select"
                 value={profile.defaultPov}
@@ -231,7 +231,7 @@ export const LiteraryProfilePage: React.FC<Props> = ({ onNotify }) => {
                 <option value="terceira_pessoa_limitada">3ª pessoa limitada (Ela 1ª · Ele 3ª)</option>
                 <option value="primeira_pessoa">1ª pessoa (Ela 1ª · Ele 1ª)</option>
                 <option value="terceira_pessoa_onisciente">3ª pessoa</option>
-                <option value="alternado">Alternado (Ela 1ª · Ele 3ª)</option>
+                <option value="alternado">Flexível (Ela 1ª · Ele 3ª)</option>
               </select>
             </div>
           </div>

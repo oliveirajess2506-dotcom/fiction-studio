@@ -77,7 +77,12 @@ if (isMainModule) {
     }
 
     const port = Number(process.env.PORT || 3001);
-    const app = createApp();
+    const db = getDb();
+    const recovered = db.recoverStaleRunningJobs();
+    if (recovered > 0) {
+      console.log(`[Fiction Studio] ${recovered} geração(ões) em andamento recuperada(s) para retry após reinício.`);
+    }
+    const app = createApp(db);
     app.listen(port, '0.0.0.0', () => {
       console.log(`[Fiction Studio] Servidor ativo em http://localhost:${port}`);
     });

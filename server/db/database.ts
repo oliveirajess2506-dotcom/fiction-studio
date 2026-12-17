@@ -364,16 +364,21 @@ export class FictionDatabase {
       CREATE INDEX IF NOT EXISTS idx_illustrations_story ON illustrations(story_id);
     `);
 
-    // Migrações seguras para bancos SQLite já existentes (sistema obrigatório de POV)
-    const povMigrations = [
+    // Migrações seguras e não-destrutivas para bancos SQLite já existentes
+    const safeMigrations = [
       'ALTER TABLE chapter_versions ADD COLUMN pov_role TEXT',
       'ALTER TABLE chapter_versions ADD COLUMN pov_character_name TEXT',
       'ALTER TABLE chapter_versions ADD COLUMN pov_person TEXT',
       'ALTER TABLE chapter_versions ADD COLUMN is_extra_pov INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE chapter_versions ADD COLUMN revisits_previous_scene INTEGER NOT NULL DEFAULT 0',
       'ALTER TABLE chapter_versions ADD COLUMN extra_pov_suggestion TEXT',
+      'ALTER TABLE generation_jobs ADD COLUMN input_payload TEXT',
+      'ALTER TABLE generation_jobs ADD COLUMN result_chapter_id TEXT',
+      'ALTER TABLE generation_jobs ADD COLUMN result_chapter_number INTEGER',
+      'ALTER TABLE generation_jobs ADD COLUMN story_title TEXT',
+      'ALTER TABLE generation_jobs ADD COLUMN idempotency_key TEXT',
     ];
-    for (const sql of povMigrations) {
+    for (const sql of safeMigrations) {
       try {
         this.db.exec(sql);
       } catch {
@@ -1771,50 +1776,94 @@ export class FictionDatabase {
     storyId: string,
     operation: string,
     promptSummary: string,
-    chapterId?: string | null
+    chapterId?: string | null,
+    options?: {
+      status?: GenerationJob['status'];
+      inputPayload?: string | null;
+      storyTitle?: string | null;
+      idempotencyKey?: string | null;
+    }
   ): GenerationJob {
     const id = uid();
     const ts = nowIso();
+    const status = options?.status || 'running';
     this.db
       .prepare(
-        `INSERT INTO generation_jobs (id, user_id, story_id, chapter_id, operation, status, prompt_summary, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)`
+        `INSERT INTO generation_jobs (
+          id, user_id, story_id, chapter_id, operation, status, prompt_summary,
+          input_payload, story_title, idempotency_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(id, userId, storyId, chapterId ?? null, operation, promptSummary, ts, ts);
+      .run(
+        id,
+        userId,
+        storyId,
+        chapterId ?? null,
+        operation,
+        status,
+        promptSummary,
+        options?.inputPayload ?? null,
+        options?.storyTitle ?? null,
+        options?.idempotencyKey ?? null,
+        ts,
+        ts
+      );
     return this.getGenerationJob(userId, id)!;
   }
 
   public updateGenerationJob(
     userId: string,
     jobId: string,
-    patch: { status: GenerationJob['status']; partialOutput?: string | null; errorMessage?: string | null }
+    patch: {
+      status: GenerationJob['status'];
+      partialOutput?: string | null;
+      errorMessage?: string | null;
+      chapterId?: string | null;
+      resultChapterId?: string | null;
+      resultChapterNumber?: number | null;
+    }
   ): void {
     this.db
       .prepare(
-        'UPDATE generation_jobs SET status = ?, partial_output = COALESCE(?, partial_output), error_message = ?, updated_at = ? WHERE id = ? AND user_id = ?'
+        `UPDATE generation_jobs
+         SET status = ?,
+             partial_output = COALESCE(?, partial_output),
+             error_message = ?,
+             chapter_id = COALESCE(?, chapter_id),
+             result_chapter_id = COALESCE(?, result_chapter_id),
+             result_chapter_number = COALESCE(?, result_chapter_number),
+             updated_at = ?
+         WHERE id = ? AND user_id = ?`
       )
       .run(
         patch.status,
         patch.partialOutput ?? null,
         patch.errorMessage ?? null,
+        patch.chapterId ?? null,
+        patch.resultChapterId ?? null,
+        patch.resultChapterNumber ?? null,
         nowIso(),
         jobId,
         userId
       );
   }
 
-  public getGenerationJob(userId: string, jobId: string): GenerationJob | null {
-    const r = this.db
-      .prepare('SELECT * FROM generation_jobs WHERE id = ? AND user_id = ?')
-      .get(jobId, userId) as Record<string, unknown> | undefined;
-    if (!r) return null;
+  private mapGenerationJob(r: Record<string, unknown>): GenerationJob {
     return {
       id: String(r.id),
       storyId: String(r.story_id),
+      storyTitle: r.story_title ? String(r.story_title) : null,
       chapterId: r.chapter_id ? String(r.chapter_id) : null,
+      resultChapterId: r.result_chapter_id ? String(r.result_chapter_id) : null,
+      resultChapterNumber:
+        r.result_chapter_number !== null && r.result_chapter_number !== undefined
+          ? Number(r.result_chapter_number)
+          : null,
       operation: String(r.operation),
       status: r.status as GenerationJob['status'],
       promptSummary: String(r.prompt_summary),
+      inputPayload: r.input_payload ? String(r.input_payload) : null,
+      idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
       partialOutput: r.partial_output ? String(r.partial_output) : null,
       errorMessage: r.error_message ? String(r.error_message) : null,
       createdAt: String(r.created_at),
@@ -1822,24 +1871,84 @@ export class FictionDatabase {
     };
   }
 
+  public getGenerationJob(userId: string, jobId: string): GenerationJob | null {
+    const r = this.db
+      .prepare('SELECT * FROM generation_jobs WHERE id = ? AND user_id = ?')
+      .get(jobId, userId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return this.mapGenerationJob(r);
+  }
+
+  public findActiveGenerationJobForStory(userId: string, storyId: string): GenerationJob | null {
+    const r = this.db
+      .prepare(
+        `SELECT * FROM generation_jobs
+         WHERE user_id = ? AND story_id = ? AND status IN ('queued', 'running')
+           AND operation LIKE 'generate_chapter%'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(userId, storyId) as Record<string, unknown> | undefined;
+    return r ? this.mapGenerationJob(r) : null;
+  }
+
+  public findGenerationJobByIdempotencyKey(
+    userId: string,
+    storyId: string,
+    idempotencyKey: string
+  ): GenerationJob | null {
+    const r = this.db
+      .prepare(
+        `SELECT * FROM generation_jobs
+         WHERE user_id = ? AND story_id = ? AND idempotency_key = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(userId, storyId, idempotencyKey) as Record<string, unknown> | undefined;
+    return r ? this.mapGenerationJob(r) : null;
+  }
+
+  public listStoryGenerationJobs(userId: string, storyId: string, limit = 10): GenerationJob[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM generation_jobs
+         WHERE user_id = ? AND story_id = ? AND operation LIKE 'generate_chapter%'
+         ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(userId, storyId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapGenerationJob(r));
+  }
+
+  public listActiveAndRecentGenerationJobs(userId: string, limit = 15): GenerationJob[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM generation_jobs
+         WHERE user_id = ? AND operation LIKE 'generate_chapter%'
+         ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(userId, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapGenerationJob(r));
+  }
+
+  public recoverStaleRunningJobs(): number {
+    const ts = nowIso();
+    const res = this.db
+      .prepare(
+        `UPDATE generation_jobs
+         SET status = 'failed',
+             error_message = COALESCE(error_message, 'A geração foi interrompida por reinício do servidor. Toque em Tentar novamente.'),
+             updated_at = ?
+         WHERE status IN ('queued', 'running')`
+      )
+      .run(ts);
+    return Number(res.changes || 0);
+  }
+
   public listInterruptedJobs(userId: string): GenerationJob[] {
     const rows = this.db
       .prepare(
-        `SELECT * FROM generation_jobs WHERE user_id = ? AND status IN ('interrupted', 'failed', 'running') ORDER BY updated_at DESC LIMIT 20`
+        `SELECT * FROM generation_jobs WHERE user_id = ? AND status IN ('interrupted', 'failed', 'running', 'queued') ORDER BY updated_at DESC LIMIT 20`
       )
       .all(userId) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      id: String(r.id),
-      storyId: String(r.story_id),
-      chapterId: r.chapter_id ? String(r.chapter_id) : null,
-      operation: String(r.operation),
-      status: r.status as GenerationJob['status'],
-      promptSummary: String(r.prompt_summary),
-      partialOutput: r.partial_output ? String(r.partial_output) : null,
-      errorMessage: r.error_message ? String(r.error_message) : null,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-    }));
+    return rows.map((r) => this.mapGenerationJob(r));
   }
 
   // ===========================================================================

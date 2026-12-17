@@ -10,6 +10,11 @@ import {
   computeNextPovPlan,
   validateTimeSkip,
 } from '../server/services/narrative/engine.js';
+import {
+  enqueueChapterGenerationJob,
+  retryChapterGenerationJob,
+  waitForBackgroundJob,
+} from '../server/services/narrative/backgroundJobs.js';
 import { researchPublicFigure } from '../server/services/research/publicFigure.js';
 import { buildConsistentIllustrationPrompt } from '../server/services/images/imageService.js';
 import {
@@ -603,7 +608,7 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
     expect(p1.fullPrompt).toContain('NÃO usar cartoon infantil');
   });
 
-  it('Teste 13 — Alternância obrigatória de POV: Ela sempre em 1ª pessoa, Ele em 1ª ou 3ª, capítulos extras não quebram a sequência e reescrita preserva POV', () => {
+  it('Teste 13 — POV flexível (sem alternância rígida): permite sequências livres, garante desenvolvimento dos dois protagonistas, suporta extras e preserva capítulos antigos', () => {
     const story = db.createStory(user.id, {
       title: 'Dois Olhares Sobre a Mesma Chuva',
       modality: 'original',
@@ -627,39 +632,52 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
       origin: 'original',
     });
 
-    // 1. Cap 1: obrigatoriamente Protagonista (Ela) em 1ª pessoa (mesmo com story.pov = terceira_pessoa_limitada!)
+    // 1. Modo automático (IA escolhe livremente)
     let detail = db.getStoryDetail(user.id, story.id)!;
-    const plan1 = computeNextPovPlan(detail, detail.chapters, detail.characters);
-    expect(plan1.nextRequiredRole).toBe('protagonista_ela');
-    expect(plan1.effectiveRole).toBe('protagonista_ela');
-    expect(plan1.effectivePerson).toBe('primeira_pessoa');
-    expect(plan1.characterName).toBe('Arya');
+    const autoPlan1 = computeNextPovPlan(detail, detail.chapters, detail.characters);
+    expect(autoPlan1.effectiveRole).toBe('auto');
+    expect(autoPlan1.femaleChapterCount).toBe(0);
+    expect(autoPlan1.maleChapterCount).toBe(0);
 
+    // 2. Podem existir vários capítulos seguidos da mesma protagonista (sem alternância fixa!)
     const ch1 = db.createChapter(user.id, story.id, {
       title: 'A Queda na Escadaria',
       content: 'Eu senti o degrau molhado escapar sob meus pés antes mesmo de conseguir gritar.',
-      povRole: plan1.effectiveRole,
-      povCharacterName: plan1.characterName,
-      povPerson: plan1.effectivePerson,
+      povRole: 'protagonista_ela',
+      povCharacterName: 'Arya',
+      povPerson: 'primeira_pessoa',
+    });
+    db.createChapter(user.id, story.id, {
+      title: 'Depois da Queda',
+      content: 'Eu ainda sentia o joelho latejando quando a porta da enfermaria se abriu.',
+      povRole: 'protagonista_ela',
+      povCharacterName: 'Arya',
+      povPerson: 'primeira_pessoa',
+    });
+    db.createChapter(user.id, story.id, {
+      title: 'A Ligação da Noite',
+      content: 'Eu encarei a tela do celular por três toques antes de atender.',
+      povRole: 'protagonista_ela',
+      povCharacterName: 'Arya',
+      povPerson: 'primeira_pessoa',
     });
 
-    // 2. Cap 2: obrigatoriamente Protagonista (Ele) em 3ª pessoa limitada (respeitando story.pov)
     detail = db.getStoryDetail(user.id, story.id)!;
-    const plan2 = computeNextPovPlan(detail, detail.chapters, detail.characters);
-    expect(plan2.nextRequiredRole).toBe('protagonista_ele');
-    expect(plan2.effectiveRole).toBe('protagonista_ele');
-    expect(plan2.effectivePerson).toBe('terceira_pessoa_limitada');
-    expect(plan2.characterName).toBe('Daniel');
+    const planAfterThreeEla = computeNextPovPlan(detail, detail.chapters, detail.characters);
+    expect(planAfterThreeEla.femaleChapterCount).toBe(3);
+    expect(planAfterThreeEla.maleChapterCount).toBe(0);
+    // Sinaliza suavemente que o protagonista masculino ainda não teve capítulo próprio
+    expect(planAfterThreeEla.missingProtagonistRole).toBe('protagonista_ele');
 
-    // Trocar configuração de POV para 1ª pessoa altera o POV dele para 1ª pessoa (mantendo Ela em 1ª)
-    db.updateStory(user.id, story.id, { pov: 'primeira_pessoa' });
-    detail = db.getStoryDetail(user.id, story.id)!;
-    const plan2FirstPerson = computeNextPovPlan(detail, detail.chapters, detail.characters);
-    expect(plan2FirstPerson.effectiveRole).toBe('protagonista_ele');
-    expect(plan2FirstPerson.effectivePerson).toBe('primeira_pessoa');
+    // A usuária ainda pode escolher manualmente continuar com Ela OU mudar para Ele
+    const manualEle = computeNextPovPlan(detail, detail.chapters, detail.characters, {
+      preferredPovRole: 'protagonista_ele',
+    });
+    expect(manualEle.effectiveRole).toBe('protagonista_ele');
+    expect(manualEle.effectivePerson).toBe('terceira_pessoa_limitada');
+    expect(manualEle.characterName).toBe('Daniel');
 
-    // Volta para 3ª pessoa limitada e salva Cap 2 revisitando o mesmo acontecimento pelo olhar dele
-    db.updateStory(user.id, story.id, { pov: 'terceira_pessoa_limitada' });
+    // Salva 2 capítulos seguidos dele (o primeiro revisitando o mesmo acontecimento pelo olhar dele)
     db.createChapter(user.id, story.id, {
       title: 'O Segundo Antes do Silêncio',
       content: 'Daniel viu o corpo de Arya perder o equilíbrio e correu sem medir os degraus.',
@@ -668,16 +686,30 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
       povPerson: 'terceira_pessoa_limitada',
       revisitsPreviousScene: true,
     });
+    db.createChapter(user.id, story.id, {
+      title: 'A Sala de Espera',
+      content: 'Ele permaneceu sentado no corredor até ouvir o médico chamá-lo pelo nome.',
+      povRole: 'protagonista_ele',
+      povCharacterName: 'Daniel',
+      povPerson: 'terceira_pessoa_limitada',
+    });
 
-    // 3. Próximo obrigatório agora é Ela — mas inserimos um Capítulo Extra do amigo Lucas!
+    // Agora ambos os protagonistas já foram desenvolvidos!
     detail = db.getStoryDetail(user.id, story.id)!;
+    const balancedPlan = computeNextPovPlan(detail, detail.chapters, detail.characters);
+    expect(balancedPlan.femaleChapterCount).toBe(3);
+    expect(balancedPlan.maleChapterCount).toBe(2);
+    expect(balancedPlan.missingProtagonistRole).toBeNull();
+
+    // 3. Capítulo extra de personagem secundário (amigo/irmão/antagonista)
     const extraPlan = computeNextPovPlan(detail, detail.chapters, detail.characters, {
+      preferredPovRole: 'extra',
       extraPovCharacterName: 'Lucas',
       extraPovPerson: 'terceira_pessoa_limitada',
     });
     expect(extraPlan.isExtraChapter).toBe(true);
     expect(extraPlan.effectiveRole).toBe('extra');
-    expect(extraPlan.nextRequiredRole).toBe('protagonista_ela');
+    expect(extraPlan.characterName).toBe('Lucas');
 
     db.createChapter(user.id, story.id, {
       title: 'O Que Lucas Ouviu no Corredor',
@@ -688,15 +720,8 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
       isExtraPov: true,
     });
 
-    // 4. Após o capítulo extra, o próximo capítulo obrigatório CONTINUA sendo Ela (nunca substituído!)
+    // 4. Prompt reforça POV flexível (sem sequência fixa) e cenas em diferentes olhares
     detail = db.getStoryDetail(user.id, story.id)!;
-    const planAfterExtra = computeNextPovPlan(detail, detail.chapters, detail.characters);
-    expect(planAfterExtra.nextRequiredRole).toBe('protagonista_ela');
-    expect(planAfterExtra.effectiveRole).toBe('protagonista_ela');
-    expect(planAfterExtra.effectivePerson).toBe('primeira_pessoa');
-    expect(planAfterExtra.characterName).toBe('Arya');
-
-    // 5. Verifica prompt do motor narrativo com regras de POV e cenas espelhadas
     const prompt = buildNarrativeSystemPrompt({
       literaryProfile: db.getLiteraryProfile(user.id),
       contentLimits: db.getContentLimits(user.id),
@@ -706,13 +731,12 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
       timeline: detail.timeline,
       projects: detail.projects,
       subplots: detail.subplots,
-      povPlan: planAfterExtra,
+      povPlan: balancedPlan,
     });
-    expect(prompt).toContain('ALTERNÂNCIA DE PONTOS DE VISTA');
-    expect(prompt).toContain('PRIMEIRA PESSOA ("eu")');
+    expect(prompt).toContain('NÃO existe alternância rígida obrigatória');
     expect(prompt).toContain('MESMO ACONTECIMENTO EM OUTRO OLHAR');
 
-    // 6. Reescrever o Cap 1 preserva seu povRole, povPerson e povCharacterName
+    // 5. Reescrever o Cap 1 preserva seu povRole, povPerson e povCharacterName
     const rewritten = db.addChapterVersion(user.id, story.id, ch1.id, {
       title: 'A Queda na Escadaria (Revisado)',
       content: 'Eu segurei o corrimão tarde demais quando o degrau molhado cedeu sob meus pés.',
@@ -722,10 +746,145 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
     expect(rewritten.activeVersion.povPerson).toBe('primeira_pessoa');
     expect(rewritten.activeVersion.povCharacterName).toBe('Arya');
 
-    // 7. Exportação limpa inclui subtítulo de POV sem vazar sugestões de IA
+    // 6. Exportação limpa mantém todos os capítulos e rótulos discretos
     const clean = buildCleanBookChapters(db.listChapters(user.id, story.id, true));
+    expect(clean).toHaveLength(6);
     expect(clean[0].povSubtitle).toBe('Arya');
-    expect(clean[1].povSubtitle).toBe('Daniel');
-    expect(clean[2].povSubtitle).toBe('Capítulo Extra · Lucas');
+    expect(clean[3].povSubtitle).toBe('Daniel');
+    expect(clean[5].povSubtitle).toBe('Capítulo Extra · Lucas');
+  });
+
+  it('Teste 14 — Geração em segundo plano real: persiste ao fechar/reabrir, evita duplicatas, permite retry e preserva integralmente histórias existentes', async () => {
+    const bgDbPath = path.join(tmpDir, 'background-jobs.db');
+    const bgDb = new FictionDatabase(bgDbPath);
+    const bgUser = bgDb.createUser('bg@fictionstudio.local', 'senha123', 'Leitora');
+
+    // Cria uma história existente com capítulo já escrito que NÃO pode ser alterado nem apagado
+    const story = bgDb.createStory(bgUser.id, {
+      title: 'História Em Andamento Intocável',
+      modality: 'original',
+      premise: 'Romance literário que já está ótimo e deve ser preservado 100%.',
+    });
+    const existingChapter = bgDb.createChapter(bgUser.id, story.id, {
+      title: 'Capítulo Original Preservado',
+      content: 'Diálogo original exato que jamais pode ser reescrito ou apagado.',
+    });
+
+    let runnerCalls = 0;
+    const delayedRunner = async (
+      targetDb: FictionDatabase,
+      targetUserId: string,
+      targetStoryId: string
+    ) => {
+      runnerCalls++;
+      await new Promise((r) => setTimeout(r, 60));
+      const created = targetDb.createChapter(targetUserId, targetStoryId, {
+        title: 'Capítulo Gerado Em Segundo Plano',
+        content: 'Texto gerado de forma assíncrona no servidor enquanto o navegador estava fechado.',
+        povRole: 'protagonista_ele',
+        povCharacterName: 'Protagonista (Ele)',
+        povPerson: 'terceira_pessoa_limitada',
+      });
+      return {
+        chapter: created,
+        tokensUsed: 1200,
+        provider: 'gemini',
+        model: 'gemini-3.8-flash',
+        memoryAddedCount: 1,
+      };
+    };
+
+    // Enfileira geração em segundo plano + simula cliques repetidos com mesma chave e chave diferente
+    const first = enqueueChapterGenerationJob(
+      bgDb,
+      bgUser.id,
+      story.id,
+      { userDirection: 'Continuar com calma', preferredPovRole: 'auto' },
+      { idempotencyKey: 'click-key-1', runner: delayedRunner }
+    );
+    expect(first.alreadyExisted).toBe(false);
+    expect(first.job.status).toBe('queued');
+
+    const dupSameKey = enqueueChapterGenerationJob(
+      bgDb,
+      bgUser.id,
+      story.id,
+      { userDirection: 'Continuar com calma', preferredPovRole: 'auto' },
+      { idempotencyKey: 'click-key-1', runner: delayedRunner }
+    );
+    expect(dupSameKey.alreadyExisted).toBe(true);
+    expect(dupSameKey.job.id).toBe(first.job.id);
+
+    const dupActiveStory = enqueueChapterGenerationJob(
+      bgDb,
+      bgUser.id,
+      story.id,
+      { userDirection: 'Outro clique rápido', preferredPovRole: 'protagonista_ela' },
+      { idempotencyKey: 'click-key-2', runner: delayedRunner }
+    );
+    expect(dupActiveStory.alreadyExisted).toBe(true);
+    expect(dupActiveStory.job.id).toBe(first.job.id);
+
+    // Aguarda execução desacoplada terminar e simula fechar e reabrir o aplicativo/banco
+    await waitForBackgroundJob(first.job.id);
+    expect(runnerCalls).toBe(1);
+    bgDb.close();
+
+    const reopenedDb = new FictionDatabase(bgDbPath);
+    const finishedJob = reopenedDb.getGenerationJob(bgUser.id, first.job.id)!;
+    expect(finishedJob.status).toBe('completed');
+    expect(finishedJob.resultChapterNumber).toBe(2);
+    expect(finishedJob.resultChapterId).toBeTruthy();
+
+    const detailAfterReopen = reopenedDb.getStoryDetail(bgUser.id, story.id)!;
+    // Sem duplicatas: exatamente 2 capítulos, e o Cap 1 original está 100% intacto (sem POV inventado retroativamente!)
+    expect(detailAfterReopen.chapters).toHaveLength(2);
+    expect(detailAfterReopen.chapters[0].id).toBe(existingChapter.id);
+    expect(detailAfterReopen.chapters[0].activeVersion.content).toBe(
+      'Diálogo original exato que jamais pode ser reescrito ou apagado.'
+    );
+    expect(detailAfterReopen.chapters[0].activeVersion.povRole).toBeUndefined();
+    expect(detailAfterReopen.chapters[1].activeVersion.title).toBe('Capítulo Gerado Em Segundo Plano');
+
+    // Testa erro + retry mantendo histórico íntegro
+    const failing = enqueueChapterGenerationJob(
+      reopenedDb,
+      bgUser.id,
+      story.id,
+      { userDirection: 'Cena na chuva' },
+      {
+        runner: async () => {
+          throw new Error('Pico temporário da IA');
+        },
+      }
+    );
+    await waitForBackgroundJob(failing.job.id);
+    const failedState = reopenedDb.getGenerationJob(bgUser.id, failing.job.id)!;
+    expect(failedState.status).toBe('failed');
+    expect(failedState.errorMessage).toContain('Pico temporário');
+
+    const retried = retryChapterGenerationJob(reopenedDb, bgUser.id, failing.job.id, {
+      runner: delayedRunner,
+    });
+    expect(retried.alreadyExisted).toBe(false);
+    await waitForBackgroundJob(retried.job.id);
+
+    const retriedState = reopenedDb.getGenerationJob(bgUser.id, retried.job.id)!;
+    expect(retriedState.status).toBe('completed');
+    expect(reopenedDb.listChapters(bgUser.id, story.id)).toHaveLength(3);
+
+    // Testa recuperação de job preso após reinício do servidor
+    const stale = reopenedDb.createGenerationJob(
+      bgUser.id,
+      story.id,
+      'generate_chapter_4',
+      'Interrompido',
+      null,
+      { status: 'running' }
+    );
+    expect(reopenedDb.recoverStaleRunningJobs()).toBe(1);
+    expect(reopenedDb.getGenerationJob(bgUser.id, stale.id)?.status).toBe('failed');
+
+    reopenedDb.close();
   });
 });

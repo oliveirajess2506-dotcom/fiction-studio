@@ -15,6 +15,10 @@ import {
   rewriteExistingChapter,
   validateTimeSkip,
 } from '../services/narrative/engine.js';
+import {
+  enqueueChapterGenerationJob,
+  retryChapterGenerationJob,
+} from '../services/narrative/backgroundJobs.js';
 import { researchPublicFigure } from '../services/research/publicFigure.js';
 import {
   generateStoryIllustration,
@@ -400,22 +404,86 @@ export function createApiRouter(db: FictionDatabase): express.Router {
     }
   });
 
+  const chapterGenerateSchema = z.object({
+    userDirection: z.string().optional(),
+    directionKind: z.enum(['direcao', 'acontecimento', 'correcao']).optional(),
+    selectedChoiceText: z.string().optional(),
+    timeSkipInstruction: z.string().optional(),
+    timeSkipConfirmed: z.boolean().optional(),
+    preferredPovRole: z.enum(['auto', 'protagonista_ela', 'protagonista_ele', 'extra']).optional(),
+    extraPovCharacterName: z.string().optional(),
+    extraPovRoleDescription: z.string().optional(),
+    extraPovPerson: z.enum(['primeira_pessoa', 'terceira_pessoa_limitada']).optional(),
+    revisitPreviousScene: z.boolean().optional(),
+    idempotencyKey: z.string().optional(),
+  });
+
   router.post('/stories/:id/chapters/generate', async (req: AuthenticatedRequest, res) => {
     try {
-      const schema = z.object({
-        userDirection: z.string().optional(),
-        directionKind: z.enum(['direcao', 'acontecimento', 'correcao']).optional(),
-        selectedChoiceText: z.string().optional(),
-        timeSkipInstruction: z.string().optional(),
-        timeSkipConfirmed: z.boolean().optional(),
-        extraPovCharacterName: z.string().optional(),
-        extraPovRoleDescription: z.string().optional(),
-        extraPovPerson: z.enum(['primeira_pessoa', 'terceira_pessoa_limitada']).optional(),
-        revisitPreviousScene: z.boolean().optional(),
-      });
-      const body = schema.parse(req.body || {});
+      const body = chapterGenerateSchema.parse(req.body || {});
       const result = await generateNextChapter(db, req.user!.id, String(req.params.id), body);
       res.status(201).json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/stories/:id/chapters/generate-async', (req: AuthenticatedRequest, res) => {
+    try {
+      const body = chapterGenerateSchema.parse(req.body || {});
+      const { idempotencyKey, ...chapterInput } = body;
+      const result = enqueueChapterGenerationJob(
+        db,
+        req.user!.id,
+        String(req.params.id),
+        chapterInput,
+        { idempotencyKey }
+      );
+      res.status(result.alreadyExisted ? 200 : 202).json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/stories/:id/generation-jobs/latest', (req: AuthenticatedRequest, res) => {
+    try {
+      const storyId = String(req.params.id);
+      const recentJobs = db.listStoryGenerationJobs(req.user!.id, storyId, 8);
+      const activeJob =
+        recentJobs.find((j) => j.status === 'queued' || j.status === 'running') || null;
+      const latestJob = recentJobs[0] || null;
+      res.json({ activeJob, latestJob, recentJobs });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/generation-jobs/active', (req: AuthenticatedRequest, res) => {
+    try {
+      const jobs = db.listActiveAndRecentGenerationJobs(req.user!.id, 15);
+      res.json({ jobs });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.get('/generation-jobs/:jobId', (req: AuthenticatedRequest, res) => {
+    try {
+      const job = db.getGenerationJob(req.user!.id, String(req.params.jobId));
+      if (!job) {
+        res.status(404).json({ error: 'Geração não encontrada.' });
+        return;
+      }
+      res.json({ job });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/generation-jobs/:jobId/retry', (req: AuthenticatedRequest, res) => {
+    try {
+      const result = retryChapterGenerationJob(db, req.user!.id, String(req.params.jobId));
+      res.status(result.alreadyExisted ? 200 : 202).json(result);
     } catch (err) {
       handleRouteError(res, err);
     }

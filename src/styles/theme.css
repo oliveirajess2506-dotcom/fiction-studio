@@ -1463,6 +1463,177 @@ a {
 }
 
 /* ==========================================================================
+   BARRA FIXA DE CONTINUAÇÃO & PAINEL RÁPIDO (ACESSO SEM ROLAR ATÉ O FIM)
+   ========================================================================== */
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin-icon {
+  animation: spinSlow 1.4s linear infinite;
+}
+
+.reading-container {
+  padding-bottom: 112px;
+}
+
+.reader-quick-dock {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 18px;
+  z-index: 45;
+  width: min(640px, calc(100vw - 32px));
+  background: rgba(250, 246, 245, 0.96);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  padding: 10px 12px;
+  box-shadow: 0 16px 36px -8px rgba(64, 0, 0, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+[data-theme='dark'] .reader-quick-dock {
+  background: rgba(48, 0, 1, 0.96);
+  border-color: rgba(255, 210, 212, 0.26);
+  box-shadow: 0 18px 40px -6px rgba(0, 0, 0, 0.65);
+}
+
+.reader-dock-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.reader-dock-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--accent-wine);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.25;
+}
+
+.reader-dock-sub {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.continuation-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(24, 0, 0, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0;
+}
+
+.continuation-sheet {
+  width: 100%;
+  max-width: 660px;
+  max-height: 86vh;
+  overflow-y: auto;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 24px 24px 0 0;
+  padding: 18px 20px calc(22px + env(safe-area-inset-bottom, 0px));
+  box-shadow: 0 -18px 48px rgba(32, 0, 0, 0.36);
+}
+
+.sheet-handle {
+  width: 42px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  margin: 0 auto 12px;
+}
+
+.pov-choice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.pov-choice-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border-soft);
+  background: var(--bg-page);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.pov-choice-btn strong {
+  font-size: 0.84rem;
+  color: var(--accent-wine);
+  line-height: 1.25;
+}
+
+.pov-choice-btn small {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  line-height: 1.3;
+}
+
+.pov-choice-btn.selected {
+  border-color: #8D0004;
+  background: linear-gradient(135deg, #650002 0%, #400000 100%);
+  color: #FAF6F5;
+}
+
+.pov-choice-btn.selected strong {
+  color: #FAF6F5;
+}
+
+.pov-choice-btn.selected small {
+  color: rgba(250, 246, 245, 0.82);
+}
+
+/* Barra global discreta para avisar capítulo pronto em outra tela */
+.global-job-banner {
+  position: fixed;
+  top: 14px;
+  right: 18px;
+  z-index: 75;
+  max-width: 390px;
+  background: linear-gradient(135deg, #650002 0%, #400000 100%);
+  color: #FAF6F5;
+  border: 1px solid rgba(255, 224, 224, 0.24);
+  border-radius: 16px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow-elevated);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.84rem;
+}
+
+/* ==========================================================================
    RESPONSIVIDADE — CELULAR ANDROID PRIORITÁRIO (100% FULL WIDTH, ZERO OVERFLOW)
    ========================================================================== */
 
@@ -1481,6 +1652,24 @@ a {
 
   .page-container {
     padding: 18px 16px calc(var(--mobile-nav-height) + 32px);
+  }
+
+  .reading-container {
+    padding-bottom: calc(var(--mobile-nav-height) + 104px);
+  }
+
+  .reader-quick-dock {
+    bottom: calc(var(--mobile-nav-height) + 10px);
+    width: calc(100vw - 24px);
+    padding: 9px 11px;
+    border-radius: 18px;
+  }
+
+  .global-job-banner {
+    top: 66px;
+    left: 12px;
+    right: 12px;
+    max-width: none;
   }
 
   .page-header {
@@ -1522,7 +1711,7 @@ a {
   }
 
   .toast-container {
-    bottom: calc(var(--mobile-nav-height) + 14px);
+    bottom: calc(var(--mobile-nav-height) + 84px);
     left: 16px;
     right: 16px;
   }

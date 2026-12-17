@@ -1,5 +1,6 @@
 import type {
   Chapter,
+  ChapterPovChoice,
   ChapterPovPerson,
   ChapterPovRole,
   Character,
@@ -17,7 +18,7 @@ export function resolveEffectivePovPerson(
   storyPov: PointOfView,
   extraPersonOverride?: ChapterPovPerson
 ): ChapterPovPerson {
-  // Regra inquebrável: a protagonista (ela) narra SEMPRE em primeira pessoa.
+  // A protagonista (ela) narra em 1ª pessoa; o protagonista (ele) segue a configuração da história.
   if (role === 'protagonista_ela') {
     return 'primeira_pessoa';
   }
@@ -28,14 +29,14 @@ export function resolveEffectivePovPerson(
 }
 
 /**
- * Infere o papel de POV de um capítulo existente (incluindo capítulos antigos salvos
- * antes desta atualização, mantendo compatibilidade retroativa perfeita).
+ * Lê o papel de POV salvo em um capítulo SEM modificar retroativamente capítulos antigos
+ * que foram escritos antes da existência dos metadados de POV.
  */
-export function inferChapterPovRole(chapter: Chapter, indexInOrderedList: number): ChapterPovRole {
+export function getStoredChapterPovRole(chapter: Chapter): ChapterPovRole | null {
   const v = chapter.activeVersion;
   if (v.povRole) return v.povRole;
   if (v.isExtraPov) return 'extra';
-  return indexInOrderedList % 2 === 0 ? 'protagonista_ela' : 'protagonista_ele';
+  return null;
 }
 
 export function formatPovPersonLabel(person: ChapterPovPerson): string {
@@ -49,34 +50,56 @@ export function formatPovRoleShort(role: ChapterPovRole): string {
 }
 
 /**
- * Calcula deterministicamente o próximo ponto de vista obrigatório da história,
- * garantindo que capítulos extras NUNCA substituam nem pulem a alternância
- * Protagonista (Ela) <-> Protagonista (Ele).
+ * Calcula o plano flexível de POV para o próximo capítulo:
+ * - NÃO impõe sequência rígida (1 dela, 1 dele, 1 dela...) — permite vários capítulos seguidos
+ *   do mesmo protagonista conforme a história pedir.
+ * - Acompanha se ambos os protagonistas já tiveram capítulos próprios para garantir que os dois
+ *   sejam desenvolvidos ao longo da história.
+ * - Permite que a usuária escolha manualmente (Ela, Ele ou Extra) OU deixe a IA decidir ('auto').
  */
 export function computeNextPovPlan(
   story: Pick<Story, 'pov'>,
   chapters: Chapter[],
   characters: Character[],
   options?: {
+    preferredPovRole?: ChapterPovChoice;
     extraPovCharacterName?: string;
     extraPovPerson?: ChapterPovPerson;
   }
 ): NextPovPlan {
   const ordered = [...chapters].sort((a, b) => a.chapterNumber - b.chapterNumber);
 
-  // Descobre os nomes dos protagonistas a partir de capítulos anteriores ou fichas de personagens
   let femaleProtagonistName = '';
   let maleProtagonistName = '';
+  let femaleChapterCount = 0;
+  let maleChapterCount = 0;
+  let extraChapterCount = 0;
+  let lastChapterPovLabel: string | null = null;
 
-  for (const ch of ordered) {
+  ordered.forEach((ch, idx) => {
     const v = ch.activeVersion;
-    if (v.povRole === 'protagonista_ela' && v.povCharacterName?.trim() && !femaleProtagonistName) {
-      femaleProtagonistName = v.povCharacterName.trim();
+    const role = getStoredChapterPovRole(ch);
+    const name = v.povCharacterName?.trim();
+
+    if (role === 'protagonista_ela') {
+      femaleChapterCount++;
+      if (name && !femaleProtagonistName) femaleProtagonistName = name;
+    } else if (role === 'protagonista_ele') {
+      maleChapterCount++;
+      if (name && !maleProtagonistName) maleProtagonistName = name;
+    } else if (role === 'extra') {
+      extraChapterCount++;
     }
-    if (v.povRole === 'protagonista_ele' && v.povCharacterName?.trim() && !maleProtagonistName) {
-      maleProtagonistName = v.povCharacterName.trim();
+
+    if (idx === ordered.length - 1 && role) {
+      lastChapterPovLabel =
+        role === 'protagonista_ela'
+          ? `Protagonista (Ela${name ? ` — ${name}` : ''})`
+          : role === 'protagonista_ele'
+            ? `Protagonista (Ele${name ? ` — ${name}` : ''})`
+            : `Capítulo Extra (${name || 'Personagem Secundário'})`;
     }
-  }
+  });
 
   const protagonists = characters.filter((c) => c.role === 'protagonista');
   const romanticPartners = characters.filter((c) => c.role === 'par_romantico');
@@ -91,51 +114,54 @@ export function computeNextPovPlan(
       'Protagonista (Ele)';
   }
 
-  // Encontra o ÚLTIMO capítulo obrigatório (ignorando capítulos extras!)
-  let lastRequiredRole: 'protagonista_ela' | 'protagonista_ele' | null = null;
-  let lastChapterPovLabel: string | null = null;
+  // Verifica se algum protagonista ainda não teve nenhum capítulo narrado
+  let missingProtagonistRole: 'protagonista_ela' | 'protagonista_ele' | null = null;
+  if (femaleChapterCount === 0 && maleChapterCount > 0) {
+    missingProtagonistRole = 'protagonista_ela';
+  } else if (maleChapterCount === 0 && femaleChapterCount > 0) {
+    missingProtagonistRole = 'protagonista_ele';
+  } else if (femaleChapterCount === 0 && maleChapterCount === 0 && ordered.length === 0) {
+    missingProtagonistRole = 'protagonista_ela';
+  }
 
-  ordered.forEach((ch, idx) => {
-    const role = inferChapterPovRole(ch, idx);
-    const name = ch.activeVersion.povCharacterName?.trim();
-    if (role === 'protagonista_ela' || role === 'protagonista_ele') {
-      lastRequiredRole = role;
-    }
-    if (idx === ordered.length - 1) {
-      lastChapterPovLabel =
-        role === 'protagonista_ela'
-          ? `Protagonista (Ela${name ? ` — ${name}` : ''})`
-          : role === 'protagonista_ele'
-            ? `Protagonista (Ele${name ? ` — ${name}` : ''})`
-            : `Capítulo Extra (${name || 'Personagem Secundário'})`;
-    }
-  });
-
-  const nextRequiredRole: 'protagonista_ela' | 'protagonista_ele' =
-    lastRequiredRole === 'protagonista_ela' ? 'protagonista_ele' : 'protagonista_ela';
+  // Recomendação suave (não obrigatória): se um dos dois ainda não narrou, sugere ele; senão livre
+  const recommendedRole: 'protagonista_ela' | 'protagonista_ele' =
+    missingProtagonistRole || 'protagonista_ela';
 
   const extraName = options?.extraPovCharacterName?.trim();
-  const isExtraChapter = Boolean(extraName);
-  const effectiveRole: ChapterPovRole = isExtraChapter ? 'extra' : nextRequiredRole;
-  const effectivePerson = resolveEffectivePovPerson(
-    effectiveRole,
-    story.pov,
-    options?.extraPovPerson
-  );
-  const characterName = isExtraChapter
-    ? extraName!
-    : nextRequiredRole === 'protagonista_ela'
-      ? femaleProtagonistName
-      : maleProtagonistName;
+  const requestedMode: ChapterPovChoice = extraName
+    ? 'extra'
+    : options?.preferredPovRole || 'auto';
+
+  const isExtraChapter = requestedMode === 'extra';
+  const effectiveRole: ChapterPovChoice = requestedMode;
+
+  const effectivePerson: ChapterPovPerson =
+    effectiveRole === 'auto'
+      ? resolveEffectivePovPerson(recommendedRole, story.pov)
+      : resolveEffectivePovPerson(effectiveRole, story.pov, options?.extraPovPerson);
+
+  const characterName =
+    effectiveRole === 'extra'
+      ? extraName || 'Personagem Secundário'
+      : effectiveRole === 'protagonista_ela'
+        ? femaleProtagonistName
+        : effectiveRole === 'protagonista_ele'
+          ? maleProtagonistName
+          : 'IA escolhe o melhor POV';
 
   return {
-    nextRequiredRole,
+    selectionMode: requestedMode,
     effectiveRole,
     effectivePerson,
     characterName,
     femaleProtagonistName,
     maleProtagonistName,
-    lastRequiredRole,
+    femaleChapterCount,
+    maleChapterCount,
+    extraChapterCount,
+    missingProtagonistRole,
+    recommendedRole,
     lastChapterPovLabel,
     isExtraChapter,
   };

@@ -182,6 +182,7 @@ export const api = {
       selectedChoiceText?: string;
       timeSkipInstruction?: string;
       timeSkipConfirmed?: boolean;
+      preferredPovRole?: 'auto' | 'protagonista_ela' | 'protagonista_ele' | 'extra';
       extraPovCharacterName?: string;
       extraPovRoleDescription?: string;
       extraPovPerson?: 'primeira_pessoa' | 'terceira_pessoa_limitada';
@@ -191,6 +192,41 @@ export const api = {
     request<{ chapter: Chapter; tokensUsed: number; provider: string; model: string }>(
       `/api/stories/${storyId}/chapters/generate`,
       { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  enqueueChapterGeneration: (
+    storyId: string,
+    payload: {
+      userDirection?: string;
+      directionKind?: DirectionKind;
+      selectedChoiceText?: string;
+      timeSkipInstruction?: string;
+      timeSkipConfirmed?: boolean;
+      preferredPovRole?: 'auto' | 'protagonista_ela' | 'protagonista_ele' | 'extra';
+      extraPovCharacterName?: string;
+      extraPovRoleDescription?: string;
+      extraPovPerson?: 'primeira_pessoa' | 'terceira_pessoa_limitada';
+      revisitPreviousScene?: boolean;
+      idempotencyKey?: string;
+    }
+  ) =>
+    request<{ job: GenerationJob; alreadyExisted: boolean }>(
+      `/api/stories/${storyId}/chapters/generate-async`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  getStoryGenerationJobs: (storyId: string) =>
+    request<{
+      activeJob: GenerationJob | null;
+      latestJob: GenerationJob | null;
+      recentJobs: GenerationJob[];
+    }>(`/api/stories/${storyId}/generation-jobs/latest`),
+  listActiveGenerationJobs: () =>
+    request<{ jobs: GenerationJob[] }>('/api/generation-jobs/active'),
+  getGenerationJob: (jobId: string) =>
+    request<{ job: GenerationJob }>(`/api/generation-jobs/${jobId}`),
+  retryGenerationJob: (jobId: string) =>
+    request<{ job: GenerationJob; alreadyExisted: boolean }>(
+      `/api/generation-jobs/${jobId}/retry`,
+      { method: 'POST' }
     ),
   rewriteChapterAI: (
     storyId: string,

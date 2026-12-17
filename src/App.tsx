@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookMarked,
   BookOpen,
@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { BrowserRouter, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
-import type { AIProviderStatus, Story, StoryDetail, StoryStatus, User } from '@shared/types';
+import type { AIProviderStatus, GenerationJob, Story, StoryDetail, StoryStatus, User } from '@shared/types';
 import { api } from './services/api';
 import { saveDeviceVaultSnapshot, tryAutoRestoreFromDeviceVault } from './services/deviceVault';
 import { HomePage } from './pages/HomePage';
@@ -42,15 +42,26 @@ interface BeforeInstallPromptEvent extends Event {
 const StoryRouteLoader: React.FC<{
   tab: StoryTab;
   defaultAuthorName: string;
+  backgroundJobs: GenerationJob[];
+  onBackgroundJobStarted: (job: GenerationJob) => void;
   onActiveStoryLoaded: (story: Story) => void;
   onLibraryChanged: () => Promise<void>;
   onNotify: (msg: string) => void;
-}> = ({ tab, defaultAuthorName, onActiveStoryLoaded, onLibraryChanged, onNotify }) => {
+}> = ({
+  tab,
+  defaultAuthorName,
+  backgroundJobs,
+  onBackgroundJobStarted,
+  onActiveStoryLoaded,
+  onLibraryChanged,
+  onNotify,
+}) => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [detail, setDetail] = useState<StoryDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const lastLoadedCompletedJobRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -70,6 +81,23 @@ const StoryRouteLoader: React.FC<{
     setLoading(true);
     load();
   }, [load]);
+
+  const storyJobs = id ? backgroundJobs.filter((j) => j.storyId === id) : [];
+  const activeOrLatestJob =
+    storyJobs.find((j) => j.status === 'queued' || j.status === 'running') || storyJobs[0] || null;
+
+  // Recarrega automaticamente a história assim que uma geração em segundo plano concluir
+  useEffect(() => {
+    if (
+      activeOrLatestJob &&
+      activeOrLatestJob.status === 'completed' &&
+      activeOrLatestJob.resultChapterId &&
+      lastLoadedCompletedJobRef.current !== activeOrLatestJob.id
+    ) {
+      lastLoadedCompletedJobRef.current = activeOrLatestJob.id;
+      void load();
+    }
+  }, [activeOrLatestJob, load]);
 
   const handleRefresh = async () => {
     await load();
@@ -114,6 +142,8 @@ const StoryRouteLoader: React.FC<{
     return (
       <ReadingPage
         story={detail}
+        backgroundJob={activeOrLatestJob}
+        onBackgroundJobStarted={onBackgroundJobStarted}
         onRefresh={handleRefresh}
         onSelectTab={handleSelectTab}
         onNavigate={(p) => navigate(p)}
@@ -174,6 +204,11 @@ const AppShell: React.FC = () => {
   const [toasts, setToasts] = useState<Array<{ id: number; text: string }>>([]);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
+  // Acompanhamento global de gerações em segundo plano (funciona mesmo navegando ou minimizando!)
+  const [backgroundJobs, setBackgroundJobs] = useState<GenerationJob[]>([]);
+  const [readyBannerJob, setReadyBannerJob] = useState<GenerationJob | null>(null);
+  const trackedActiveIdsRef = useRef<Set<string>>(new Set());
+
   const notify = useCallback((text: string) => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, text }]);
@@ -189,6 +224,94 @@ const AppShell: React.FC = () => {
       void saveDeviceVaultSnapshot({ allowEmpty: options?.allowEmpty });
     }
   }, []);
+
+  const syncBackgroundJobs = useCallback(async () => {
+    try {
+      const { jobs } = await api.listActiveGenerationJobs();
+      setBackgroundJobs(jobs);
+
+      let anyCompleted = false;
+      for (const job of jobs) {
+        if (job.status === 'queued' || job.status === 'running') {
+          trackedActiveIdsRef.current.add(job.id);
+        } else if (job.status === 'completed' && trackedActiveIdsRef.current.has(job.id)) {
+          trackedActiveIdsRef.current.delete(job.id);
+          anyCompleted = true;
+          setReadyBannerJob(job);
+          const titleLabel = job.storyTitle ? ` de "${job.storyTitle}"` : '';
+          const msg = job.resultChapterNumber
+            ? `Capítulo ${job.resultChapterNumber}${titleLabel} está pronto!`
+            : `Novo capítulo${titleLabel} pronto!`;
+          notify(msg);
+
+          if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+            try {
+              new Notification('Fiction Studio', {
+                body: msg,
+                icon: '/icons/icon-192.png',
+              });
+            } catch {
+              // Ignora caso o navegador bloqueie notificações em segundo plano
+            }
+          }
+        } else if (job.status === 'failed' && trackedActiveIdsRef.current.has(job.id)) {
+          trackedActiveIdsRef.current.delete(job.id);
+          notify(job.errorMessage || 'A geração em segundo plano encontrou um erro. Você pode tentar novamente.');
+        }
+      }
+
+      if (anyCompleted) {
+        await refreshLibrary();
+      }
+    } catch {
+      // Sem conexão momentânea: mantém estado atual e tenta novamente no próximo ciclo/reconexão
+    }
+  }, [notify, refreshLibrary]);
+
+  const handleBackgroundJobStarted = useCallback((job: GenerationJob) => {
+    if (job.status === 'queued' || job.status === 'running') {
+      trackedActiveIdsRef.current.add(job.id);
+    }
+    setBackgroundJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+    if (
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'default'
+    ) {
+      Notification.requestPermission().catch(() => {});
+    }
+  }, []);
+
+  const hasActiveBackgroundJob = backgroundJobs.some(
+    (j) => j.status === 'queued' || j.status === 'running'
+  );
+
+  // Polling leve somente enquanto houver geração ativa em segundo plano
+  useEffect(() => {
+    if (!hasActiveBackgroundJob) return;
+    const timer = window.setInterval(() => {
+      void syncBackgroundJobs();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasActiveBackgroundJob, syncBackgroundJobs]);
+
+  // Ao voltar para o app (desminimizar) ou recuperar internet, sincroniza gerações imediatamente
+  useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        void syncBackgroundJobs();
+      }
+    };
+    const onOnline = () => {
+      void syncBackgroundJobs();
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [syncBackgroundJobs]);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -236,11 +359,12 @@ const AppShell: React.FC = () => {
         setStories(finalStories);
         setProviderStatus(status);
         if (finalStories.length > 0) setActiveStory(finalStories[0]);
+        void syncBackgroundJobs();
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Erro ao carregar dados iniciais.');
       }
     })();
-  }, [notify]);
+  }, [notify, syncBackgroundJobs]);
 
   useEffect(() => {
     if (!user) return;
@@ -508,6 +632,8 @@ const AppShell: React.FC = () => {
                 <StoryRouteLoader
                   tab="reading"
                   defaultAuthorName={user.displayName}
+                  backgroundJobs={backgroundJobs}
+                  onBackgroundJobStarted={handleBackgroundJobStarted}
                   onActiveStoryLoaded={setActiveStory}
                   onLibraryChanged={refreshLibrary}
                   onNotify={notify}
@@ -520,6 +646,8 @@ const AppShell: React.FC = () => {
                 <StoryRouteLoader
                   tab="notebook"
                   defaultAuthorName={user.displayName}
+                  backgroundJobs={backgroundJobs}
+                  onBackgroundJobStarted={handleBackgroundJobStarted}
                   onActiveStoryLoaded={setActiveStory}
                   onLibraryChanged={refreshLibrary}
                   onNotify={notify}
@@ -532,6 +660,8 @@ const AppShell: React.FC = () => {
                 <StoryRouteLoader
                   tab="characters"
                   defaultAuthorName={user.displayName}
+                  backgroundJobs={backgroundJobs}
+                  onBackgroundJobStarted={handleBackgroundJobStarted}
                   onActiveStoryLoaded={setActiveStory}
                   onLibraryChanged={refreshLibrary}
                   onNotify={notify}
@@ -544,6 +674,8 @@ const AppShell: React.FC = () => {
                 <StoryRouteLoader
                   tab="gallery"
                   defaultAuthorName={user.displayName}
+                  backgroundJobs={backgroundJobs}
+                  onBackgroundJobStarted={handleBackgroundJobStarted}
                   onActiveStoryLoaded={setActiveStory}
                   onLibraryChanged={refreshLibrary}
                   onNotify={notify}
@@ -556,6 +688,8 @@ const AppShell: React.FC = () => {
                 <StoryRouteLoader
                   tab="finalize"
                   defaultAuthorName={user.displayName}
+                  backgroundJobs={backgroundJobs}
+                  onBackgroundJobStarted={handleBackgroundJobStarted}
                   onActiveStoryLoaded={setActiveStory}
                   onLibraryChanged={refreshLibrary}
                   onNotify={notify}
@@ -643,6 +777,46 @@ const AppShell: React.FC = () => {
               </button>
             </div>
             {renderSidebarNav()}
+          </div>
+        </div>
+      )}
+
+      {readyBannerJob && !location.pathname.includes(`/historia/${readyBannerJob.storyId}/leitura`) && (
+        <div className="global-job-banner" role="status" aria-live="polite">
+          <div style={{ minWidth: 0 }}>
+            <strong>
+              {readyBannerJob.resultChapterNumber
+                ? `Capítulo ${readyBannerJob.resultChapterNumber} pronto!`
+                : 'Novo capítulo pronto!'}
+            </strong>
+            {readyBannerJob.storyTitle && (
+              <div style={{ fontSize: '0.76rem', opacity: 0.88, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {readyBannerJob.storyTitle}
+              </div>
+            )}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ padding: '6px 12px', fontSize: '0.78rem' }}
+              onClick={() => {
+                const targetId = readyBannerJob.storyId;
+                setReadyBannerJob(null);
+                navigate(`/historia/${targetId}/leitura`);
+              }}
+            >
+              Ler agora
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ color: '#FAF6F5', padding: '6px' }}
+              aria-label="Fechar aviso"
+              onClick={() => setReadyBannerJob(null)}
+            >
+              <X size={14} />
+            </button>
           </div>
         </div>
       )}

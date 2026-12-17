@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -9,6 +11,7 @@ import {
   Feather,
   History,
   Image as ImageIcon,
+  Loader2,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -20,8 +23,10 @@ import {
 } from 'lucide-react';
 import type {
   Chapter,
+  ChapterPovChoice,
   ChapterPovPerson,
   DirectionKind,
+  GenerationJob,
   PointOfView,
   StoryDetail,
   StoryPacing,
@@ -31,7 +36,7 @@ import {
   computeNextPovPlan,
   formatPovPersonLabel,
   formatPovRoleShort,
-  inferChapterPovRole,
+  getStoredChapterPovRole,
   resolveEffectivePovPerson,
   resolveMalePovPerson,
 } from '@shared/pov';
@@ -40,14 +45,25 @@ import { api, ApiError } from '../services/api';
 
 interface Props {
   story: StoryDetail;
+  backgroundJob?: GenerationJob | null;
+  onBackgroundJobStarted?: (job: GenerationJob) => void;
   onRefresh: () => Promise<void>;
   onSelectTab: (tab: StoryTab) => void;
   onNavigate: (path: string) => void;
   onNotify: (msg: string) => void;
 }
 
+function makeClientIdempotencyKey(storyId: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${storyId}-${crypto.randomUUID()}`;
+  }
+  return `${storyId}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export const ReadingPage: React.FC<Props> = ({
   story,
+  backgroundJob,
+  onBackgroundJobStarted,
   onRefresh,
   onSelectTab,
   onNavigate,
@@ -65,6 +81,62 @@ export const ReadingPage: React.FC<Props> = ({
     }
   }, [story.id, story.chapters, activeChapterId]);
 
+  // Recupera o estado da última geração desta história ao abrir/reabrir o app
+  const [localStoryJob, setLocalStoryJob] = useState<GenerationJob | null>(null);
+  const [dismissedJobIds, setDismissedJobIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getStoryGenerationJobs(story.id)
+      .then((res) => {
+        if (cancelled) return;
+        const job = res.activeJob || res.latestJob;
+        if (job) {
+          setLocalStoryJob(job);
+          if (job.status === 'queued' || job.status === 'running') {
+            onBackgroundJobStarted?.(job);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [story.id, onBackgroundJobStarted]);
+
+  // Combina o job global em tempo real com o job recuperado para esta história
+  const effectiveJob: GenerationJob | null =
+    backgroundJob && backgroundJob.storyId === story.id
+      ? backgroundJob
+      : localStoryJob && localStoryJob.storyId === story.id
+        ? localStoryJob
+        : null;
+
+  const isJobActive = effectiveJob?.status === 'queued' || effectiveJob?.status === 'running';
+  const isJobFailed =
+    effectiveJob &&
+    (effectiveJob.status === 'failed' || effectiveJob.status === 'interrupted') &&
+    !dismissedJobIds.has(effectiveJob.id);
+  const isJobCompletedReady =
+    effectiveJob &&
+    effectiveJob.status === 'completed' &&
+    Boolean(effectiveJob.resultChapterId) &&
+    effectiveJob.resultChapterId !== activeChapterId &&
+    !dismissedJobIds.has(effectiveJob.id);
+
+  // Quando a geração terminar enquanto a leitora ainda não tem capítulos (Cap 1), abre automaticamente
+  useEffect(() => {
+    if (
+      effectiveJob?.status === 'completed' &&
+      effectiveJob.resultChapterId &&
+      story.chapters.some((c) => c.id === effectiveJob.resultChapterId) &&
+      !activeChapterId
+    ) {
+      setActiveChapterId(effectiveJob.resultChapterId);
+    }
+  }, [effectiveJob, story.chapters, activeChapterId]);
+
   const currentIndex = story.chapters.findIndex((c) => c.id === activeChapterId);
   const resolvedIndex = currentIndex >= 0 ? currentIndex : story.chapters.length - 1;
   const currentChapter: Chapter | undefined = story.chapters[resolvedIndex];
@@ -72,15 +144,17 @@ export const ReadingPage: React.FC<Props> = ({
   // Menu recolhível de ferramentas do capítulo (mantém a leitura limpa!)
   const [showChapterTools, setShowChapterTools] = useState(false);
 
-  // Direção criativa para o próximo capítulo
+  // Painel rápido acessível de continuação (Bottom Sheet / Floating Drawer)
+  const [sheetOpen, setSheetOpen] = useState(false);
+
+  // Direção criativa + POV flexível (sem alternância rígida)
   const [showAdvancedDirection, setShowAdvancedDirection] = useState(false);
   const [directionKind, setDirectionKind] = useState<DirectionKind>('direcao');
   const [directionText, setDirectionText] = useState('');
   const [selectedChoiceKey, setSelectedChoiceKey] = useState<'A' | 'B' | 'C' | 'D' | null>(null);
   const [freeChoiceText, setFreeChoiceText] = useState('');
 
-  // Alternância obrigatória de POV + Capítulo Extra + Cena Espelhada
-  const [chapterPovMode, setChapterPovMode] = useState<'obrigatorio' | 'extra'>('obrigatorio');
+  const [preferredPovRole, setPreferredPovRole] = useState<ChapterPovChoice>('auto');
   const [extraPovName, setExtraPovName] = useState('');
   const [extraPovRoleDesc, setExtraPovRoleDesc] = useState('');
   const [extraPovPerson, setExtraPovPerson] = useState<ChapterPovPerson>(
@@ -96,8 +170,9 @@ export const ReadingPage: React.FC<Props> = ({
   );
   const [timeSkipConfirmed, setTimeSkipConfirmed] = useState(false);
 
-  // Geração / Reescrita / Edição manual
-  const [generating, setGenerating] = useState(false);
+  // Envio assíncrono (evita cliques duplos antes da resposta 202)
+  const [submittingJob, setSubmittingJob] = useState(false);
+  const pendingKeyRef = useRef<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<{ msg: string; needsSetup?: boolean } | null>(null);
 
   const [showVersionsDrawer, setShowVersionsDrawer] = useState(false);
@@ -115,15 +190,12 @@ export const ReadingPage: React.FC<Props> = ({
 
   const [generatingIllust, setGeneratingIllust] = useState(false);
 
-  // Plano determinístico do próximo POV obrigatório (e eventual extra selecionado)
-  const mandatoryPlan = computeNextPovPlan(story, story.chapters, story.characters);
-  const activePlan =
-    chapterPovMode === 'extra' && extraPovName.trim()
-      ? computeNextPovPlan(story, story.chapters, story.characters, {
-          extraPovCharacterName: extraPovName.trim(),
-          extraPovPerson,
-        })
-      : mandatoryPlan;
+  // Plano flexível de POV (sem forçar alternância fixa!)
+  const povPlan = computeNextPovPlan(story, story.chapters, story.characters, {
+    preferredPovRole,
+    extraPovCharacterName: preferredPovRole === 'extra' ? extraPovName.trim() : undefined,
+    extraPovPerson,
+  });
 
   const secondaryCharacters = story.characters.filter(
     (c) => c.role !== 'protagonista' && c.role !== 'par_romantico'
@@ -134,6 +206,9 @@ export const ReadingPage: React.FC<Props> = ({
     setSelectedChoiceKey(null);
     setFreeChoiceText('');
     setErrorBanner(null);
+    if (effectiveJob?.resultChapterId === chapterId) {
+      setDismissedJobIds((prev) => new Set(prev).add(effectiveJob.id));
+    }
     chapterTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
@@ -153,8 +228,8 @@ export const ReadingPage: React.FC<Props> = ({
       await onRefresh();
       onNotify(
         pov === 'primeira_pessoa'
-          ? 'POV do protagonista (ele) alterado para 1ª pessoa. A protagonista (ela) segue sempre em 1ª pessoa.'
-          : 'POV do protagonista (ele) alterado para 3ª pessoa limitada. A protagonista (ela) segue sempre em 1ª pessoa.'
+          ? 'POV do protagonista (ele) alterado para 1ª pessoa.'
+          : 'POV do protagonista (ele) alterado para 3ª pessoa limitada.'
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Erro ao atualizar POV.');
@@ -172,26 +247,31 @@ export const ReadingPage: React.FC<Props> = ({
     }
   };
 
-  const handleGenerateNextChapter = async (overrideExtra?: {
+  const handleStartBackgroundGeneration = async (overrideExtra?: {
     characterName: string;
     roleDescription?: string;
     direction?: string;
   }) => {
-    if (generating) return;
+    if (submittingJob || isJobActive) return;
 
+    const chosenRole: ChapterPovChoice = overrideExtra ? 'extra' : preferredPovRole;
     const useExtraName =
       overrideExtra?.characterName?.trim() ||
-      (chapterPovMode === 'extra' ? extraPovName.trim() : '');
+      (chosenRole === 'extra' ? extraPovName.trim() : '');
 
-    if (chapterPovMode === 'extra' && !useExtraName && !overrideExtra) {
-      const msg = 'Digite o nome do personagem para escrever o capítulo extra.';
+    if (chosenRole === 'extra' && !useExtraName) {
+      const msg = 'Digite ou escolha o nome do personagem para o capítulo extra.';
       setErrorBanner({ msg });
       onNotify(msg);
       return;
     }
 
-    setGenerating(true);
+    setSubmittingJob(true);
     setErrorBanner(null);
+
+    if (!pendingKeyRef.current) {
+      pendingKeyRef.current = makeClientIdempotencyKey(story.id);
+    }
 
     let selectedChoiceText: string | undefined;
     if (selectedChoiceKey && currentChapter?.activeVersion.choicePrompt) {
@@ -217,38 +297,48 @@ export const ReadingPage: React.FC<Props> = ({
     }
 
     try {
-      const res = await api.generateChapter(story.id, {
+      const res = await api.enqueueChapterGeneration(story.id, {
         userDirection: overrideExtra?.direction || directionText.trim() || undefined,
         directionKind,
         selectedChoiceText,
         timeSkipInstruction: showTimeSkip && timeSkipInput.trim() ? timeSkipInput.trim() : undefined,
         timeSkipConfirmed,
+        preferredPovRole: chosenRole,
         extraPovCharacterName: useExtraName || undefined,
         extraPovRoleDescription:
           overrideExtra?.roleDescription ||
-          (chapterPovMode === 'extra' ? extraPovRoleDesc.trim() || undefined : undefined),
+          (chosenRole === 'extra' ? extraPovRoleDesc.trim() || undefined : undefined),
         extraPovPerson: useExtraName ? extraPovPerson : undefined,
         revisitPreviousScene: revisitPreviousScene || undefined,
+        idempotencyKey: pendingKeyRef.current,
       });
-      await onRefresh();
-      setActiveChapterId(res.chapter.id);
+
+      pendingKeyRef.current = null;
+      setLocalStoryJob(res.job);
+      onBackgroundJobStarted?.(res.job);
+      setSheetOpen(false);
       setDirectionText('');
       setSelectedChoiceKey(null);
       setFreeChoiceText('');
-      setChapterPovMode('obrigatorio');
-      setExtraPovName('');
-      setExtraPovRoleDesc('');
       setRevisitPreviousScene(false);
       setShowTimeSkip(false);
       setTimeSkipInput('');
       setTimeSkipValidation(null);
-      onNotify(`Capítulo ${res.chapter.chapterNumber} pronto!`);
-      setTimeout(() => {
-        chapterTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 120);
+      if (chosenRole === 'extra') {
+        setPreferredPovRole('auto');
+        setExtraPovName('');
+        setExtraPovRoleDesc('');
+      }
+
+      onNotify(
+        res.alreadyExisted
+          ? 'Já existe um capítulo sendo gerado em segundo plano para esta história.'
+          : 'Geração iniciada em segundo plano! Você pode sair, navegar ou minimizar o app.'
+      );
     } catch (err) {
+      pendingKeyRef.current = null;
       const msg =
-        err instanceof Error ? err.message : 'Não foi possível gerar o próximo capítulo.';
+        err instanceof Error ? err.message : 'Não foi possível iniciar a geração do capítulo.';
       if (err instanceof ApiError && err.code === 'AI_NOT_CONFIGURED') {
         setErrorBanner({ msg, needsSetup: true });
       } else {
@@ -256,7 +346,25 @@ export const ReadingPage: React.FC<Props> = ({
       }
       onNotify(msg);
     } finally {
-      setGenerating(false);
+      setSubmittingJob(false);
+    }
+  };
+
+  const handleRetryFailedJob = async () => {
+    if (!effectiveJob || submittingJob || isJobActive) return;
+    setSubmittingJob(true);
+    setErrorBanner(null);
+    try {
+      const res = await api.retryGenerationJob(effectiveJob.id);
+      setLocalStoryJob(res.job);
+      onBackgroundJobStarted?.(res.job);
+      onNotify('Tentando gerar novamente em segundo plano…');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao tentar novamente.';
+      setErrorBanner({ msg });
+      onNotify(msg);
+    } finally {
+      setSubmittingJob(false);
     }
   };
 
@@ -419,13 +527,13 @@ export const ReadingPage: React.FC<Props> = ({
 
   const handleAcceptExtraPovSuggestion = async () => {
     const sug = currentChapter?.activeVersion.extraPovSuggestion;
-    if (!currentChapter || !sug || generating) return;
+    if (!currentChapter || !sug || isJobActive || submittingJob) return;
     await api
       .updateChapterVersion(story.id, currentChapter.id, currentChapter.activeVersionId, {
         extraPovSuggestion: { ...sug, status: 'accepted' },
       })
       .catch(() => {});
-    await handleGenerateNextChapter({
+    await handleStartBackgroundGeneration({
       characterName: sug.characterName,
       roleDescription: sug.roleDescription,
       direction: sug.suggestedScene || sug.reason,
@@ -436,17 +544,22 @@ export const ReadingPage: React.FC<Props> = ({
     ? story.illustrations.filter((i) => i.chapterId === currentChapter.id)
     : [];
 
-  const currentChapterPovRole =
-    currentChapter && resolvedIndex >= 0
-      ? inferChapterPovRole(currentChapter, resolvedIndex)
+  // Lê apenas o POV realmente salvo no capítulo (não inventa rótulos retroativos para capítulos antigos!)
+  const storedChapterPovRole = currentChapter ? getStoredChapterPovRole(currentChapter) : null;
+  const storedChapterPovPerson =
+    currentChapter && storedChapterPovRole
+      ? currentChapter.activeVersion.povPerson ||
+        resolveEffectivePovPerson(storedChapterPovRole, story.pov)
       : null;
-  const currentChapterPovPerson =
-    currentChapter && currentChapterPovRole
-      ? currentChapterPovRole === 'protagonista_ela'
-        ? 'primeira_pessoa'
-        : currentChapter.activeVersion.povPerson ||
-          resolveEffectivePovPerson(currentChapterPovRole, story.pov)
-      : null;
+
+  const currentPovSelectionSummary =
+    preferredPovRole === 'auto'
+      ? 'POV: IA escolhe (livre)'
+      : preferredPovRole === 'protagonista_ela'
+        ? `POV: ${povPlan.femaleProtagonistName} (1ª pessoa)`
+        : preferredPovRole === 'protagonista_ele'
+          ? `POV: ${povPlan.maleProtagonistName} (${formatPovPersonLabel(resolveMalePovPerson(story.pov))})`
+          : `Extra: ${extraPovName.trim() || 'Outro personagem'}`;
 
   return (
     <div className="page-container reading-container" ref={chapterTopRef}>
@@ -475,17 +588,19 @@ export const ReadingPage: React.FC<Props> = ({
             onChange={(e) => goToChapter(e.target.value)}
           >
             {story.chapters.length === 0 ? (
-              <option value="">Começar Capítulo 1 (Ela · 1ª pessoa)</option>
+              <option value="">Começar Capítulo 1</option>
             ) : (
-              story.chapters.map((ch, idx) => {
-                const r = inferChapterPovRole(ch, idx);
-                const shortTag =
-                  r === 'extra' && ch.activeVersion.povCharacterName
-                    ? `Extra: ${ch.activeVersion.povCharacterName}`
-                    : formatPovRoleShort(r);
+              story.chapters.map((ch) => {
+                const r = getStoredChapterPovRole(ch);
+                const shortTag = r
+                  ? r === 'extra' && ch.activeVersion.povCharacterName
+                    ? ` (Extra: ${ch.activeVersion.povCharacterName})`
+                    : ` (${formatPovRoleShort(r)})`
+                  : '';
                 return (
                   <option key={ch.id} value={ch.id}>
-                    Cap. {ch.chapterNumber} ({shortTag}) — {ch.activeVersion.title}
+                    Cap. {ch.chapterNumber}
+                    {shortTag} — {ch.activeVersion.title}
                   </option>
                 );
               })
@@ -541,14 +656,14 @@ export const ReadingPage: React.FC<Props> = ({
                 value={story.pov === 'primeira_pessoa' ? 'primeira_pessoa' : 'terceira_pessoa_limitada'}
                 onChange={(e) => handleChangeMalePov(e.target.value as PointOfView)}
               >
-                <option value="terceira_pessoa_limitada">3ª pessoa limitada (Ela sempre em 1ª)</option>
+                <option value="terceira_pessoa_limitada">3ª pessoa limitada (Ela em 1ª)</option>
                 <option value="primeira_pessoa">1ª pessoa (Ela e Ele em 1ª)</option>
               </select>
             </div>
           </div>
           <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 12px' }}>
-            Alternância obrigatória ativa: a protagonista (ela) narra sempre em <strong>1ª pessoa</strong>;
-            os capítulos dele alternam automaticamente usando a opção acima.
+            POV flexível: sem sequência fixa — você ou a IA escolhem o melhor olhar para cada cena,
+            desenvolvendo ambos os protagonistas ao longo da história.
           </p>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {currentChapter && (
@@ -742,19 +857,19 @@ export const ReadingPage: React.FC<Props> = ({
           <div className="chapter-eyebrow">Capítulo {currentChapter.chapterNumber}</div>
           <h2 className="chapter-heading">{currentChapter.activeVersion.title}</h2>
           <div className="chapter-meta-bar" style={{ flexWrap: 'wrap' }}>
-            {currentChapterPovRole && (
+            {storedChapterPovRole && (
               <span
                 className={`badge ${
-                  currentChapterPovRole === 'extra' ? 'badge-accent' : 'badge-wine'
+                  storedChapterPovRole === 'extra' ? 'badge-accent' : 'badge-wine'
                 }`}
                 style={{ fontSize: '0.73rem' }}
               >
                 <Eye size={11} />
-                {currentChapterPovRole === 'protagonista_ela'
+                {storedChapterPovRole === 'protagonista_ela'
                   ? `POV Dela${currentChapter.activeVersion.povCharacterName ? ` · ${currentChapter.activeVersion.povCharacterName}` : ''} · 1ª pessoa`
-                  : currentChapterPovRole === 'protagonista_ele'
+                  : storedChapterPovRole === 'protagonista_ele'
                     ? `POV Dele${currentChapter.activeVersion.povCharacterName ? ` · ${currentChapter.activeVersion.povCharacterName}` : ''} · ${
-                        currentChapterPovPerson ? formatPovPersonLabel(currentChapterPovPerson) : '3ª pessoa'
+                        storedChapterPovPerson ? formatPovPersonLabel(storedChapterPovPerson) : '3ª pessoa'
                       }`
                     : `Capítulo Extra · ${currentChapter.activeVersion.povCharacterName || 'Outro olhar'}`}
               </span>
@@ -805,10 +920,18 @@ export const ReadingPage: React.FC<Props> = ({
           <Sparkles size={30} style={{ color: 'var(--accent-antique)' }} />
           <h3>Pronta para começar a ler?</h3>
           <p>
-            Toque no botão abaixo para a escritora começar o <strong>Capítulo 1</strong> pela
-            perspectiva da <strong>protagonista (ela) em 1ª pessoa</strong>, seguindo exatamente a
-            sua ideia.
+            Toque em <strong>Continuar / POV</strong> na barra fixa abaixo para começar o{' '}
+            <strong>Capítulo 1</strong> seguindo exatamente a sua ideia.
           </p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={isJobActive}
+            onClick={() => setSheetOpen(true)}
+          >
+            <Feather size={16} />
+            {isJobActive ? 'Gerando Capítulo 1 em segundo plano…' : 'Começar Capítulo 1'}
+          </button>
         </div>
       )}
 
@@ -841,16 +964,16 @@ export const ReadingPage: React.FC<Props> = ({
             <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
               <button
                 className="btn btn-primary btn-sm"
-                disabled={generating}
+                disabled={isJobActive || submittingJob}
                 onClick={handleAcceptExtraPovSuggestion}
               >
                 <UserPlus size={14} />
-                {generating
-                  ? 'Escrevendo capítulo extra…'
+                {isJobActive
+                  ? 'Geração em andamento…'
                   : `Escrever Capítulo Extra (${currentChapter.activeVersion.extraPovSuggestion.characterName})`}
               </button>
               <button className="btn btn-ghost btn-sm" onClick={handleDismissExtraPovSuggestion}>
-                Seguir sequência principal
+                Agora não
               </button>
             </div>
           </div>
@@ -930,270 +1053,412 @@ export const ReadingPage: React.FC<Props> = ({
               onChange={(e) => setFreeChoiceText(e.target.value)}
             />
           )}
+
+          {selectedChoiceKey && (
+            <div style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={isJobActive}
+                onClick={() => setSheetOpen(true)}
+              >
+                <Feather size={14} /> Confirmar escolha e continuar
+              </button>
+            </div>
+          )}
         </section>
       )}
 
-      {/* CONTINUAR HISTÓRIA — ALTERNÂNCIA OBRIGATÓRIA DE POV + CAPÍTULO EXTRA OPCIONAL */}
-      <section className="card">
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 8,
-            marginBottom: 10,
-          }}
-        >
-          <h3 style={{ margin: 0, fontFamily: 'var(--font-display)', fontSize: '1.4rem', color: 'var(--accent-wine)' }}>
-            {story.chapters.length === 0
-              ? 'Começar Capítulo 1'
-              : `Continuar — Capítulo ${story.chapters.length + 1}`}
-          </h3>
-          <span className="badge badge-wine" style={{ fontSize: '0.75rem' }}>
-            <Eye size={12} />
-            {mandatoryPlan.nextRequiredRole === 'protagonista_ela'
-              ? `Próximo obrigatório: Ela (${mandatoryPlan.femaleProtagonistName} · 1ª pessoa)`
-              : `Próximo obrigatório: Ele (${mandatoryPlan.maleProtagonistName} · ${formatPovPersonLabel(
-                  resolveMalePovPerson(story.pov)
-                )})`}
-          </span>
-        </div>
-
-        {/* Alternar entre sequência obrigatória e capítulo extra complementar */}
-        {story.chapters.length > 0 && (
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+      {/* BARRA FIXA DE ACESSO RÁPIDO (SEMPRE ACESSÍVEL SEM PRECISAR ROLAR ATÉ O FIM!) */}
+      <div className="reader-quick-dock" role="region" aria-label="Controles rápidos de continuação">
+        {isJobActive ? (
+          <>
+            <div className="reader-dock-info">
+              <div className="reader-dock-title">
+                <Loader2 size={15} className="spin-icon" />
+                {effectiveJob?.status === 'queued'
+                  ? 'Aguardando na fila…'
+                  : `Gerando Capítulo ${story.chapters.length + 1}…`}
+              </div>
+              <div className="reader-dock-sub">
+                Pode sair ou minimizar — salvamos automaticamente
+              </div>
+            </div>
+            <span className="badge badge-wine" style={{ flexShrink: 0 }}>
+              {effectiveJob?.status === 'queued' ? 'Aguardando' : 'Gerando'}
+            </span>
+          </>
+        ) : isJobCompletedReady && effectiveJob?.resultChapterId ? (
+          <>
+            <div className="reader-dock-info">
+              <div className="reader-dock-title">
+                <CheckCircle2 size={15} />
+                Capítulo {effectiveJob.resultChapterNumber || story.chapters.length} pronto!
+              </div>
+              <div className="reader-dock-sub">Salvo na sua história</div>
+            </div>
             <button
               type="button"
-              className={`btn btn-sm ${chapterPovMode === 'obrigatorio' ? 'btn-wine' : 'btn-secondary'}`}
-              onClick={() => setChapterPovMode('obrigatorio')}
+              className="btn btn-primary btn-sm"
+              style={{ flexShrink: 0 }}
+              onClick={() => goToChapter(effectiveJob.resultChapterId!)}
             >
-              <Eye size={13} />
-              {mandatoryPlan.nextRequiredRole === 'protagonista_ela'
-                ? 'POV Dela (obrigatório · 1ª pessoa)'
-                : `POV Dele (obrigatório · ${formatPovPersonLabel(resolveMalePovPerson(story.pov))})`}
+              Ler agora
             </button>
+          </>
+        ) : isJobFailed && effectiveJob ? (
+          <>
+            <div className="reader-dock-info">
+              <div className="reader-dock-title">
+                <AlertCircle size={15} />
+                Erro na geração
+              </div>
+              <div className="reader-dock-sub">
+                {effectiveJob.errorMessage || 'Tente novamente em instantes'}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={submittingJob}
+                onClick={handleRetryFailedJob}
+              >
+                <RefreshCw size={13} /> Tentar novamente
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ padding: '7px 9px' }}
+                aria-label="Abrir opções de continuação"
+                onClick={() => setSheetOpen(true)}
+              >
+                <SlidersHorizontal size={14} />
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="reader-dock-info">
+              <div className="reader-dock-title">
+                {story.chapters.length === 0
+                  ? 'Capítulo 1 pronto para começar'
+                  : `Próximo: Capítulo ${story.chapters.length + 1}`}
+              </div>
+              <div className="reader-dock-sub">{currentPovSelectionSummary}</div>
+            </div>
             <button
+              id="open-continuation-sheet-btn"
               type="button"
-              className={`btn btn-sm ${chapterPovMode === 'extra' ? 'btn-wine' : 'btn-secondary'}`}
-              onClick={() => setChapterPovMode('extra')}
+              className="btn btn-primary btn-sm"
+              style={{ flexShrink: 0 }}
+              onClick={() => setSheetOpen(true)}
             >
-              <UserPlus size={13} />
-              Capítulo Extra (outro personagem)
+              <Feather size={14} />
+              Continuar · POV
             </button>
-          </div>
+          </>
         )}
+      </div>
 
-        {/* Configuração de Capítulo Extra (complementar — não substitui o obrigatório!) */}
-        {story.chapters.length > 0 && chapterPovMode === 'extra' && (
-          <div className="card-blush" style={{ marginBottom: 12 }}>
-            <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: '0 0 10px' }}>
-              Capítulo complementar na perspectiva de um amigo, familiar, antagonista ou personagem
-              secundário. <strong>Não substitui</strong> a alternância principal — depois voltamos
-              para{' '}
-              <strong>
-                {mandatoryPlan.nextRequiredRole === 'protagonista_ela'
-                  ? `${mandatoryPlan.femaleProtagonistName} (Ela)`
-                  : `${mandatoryPlan.maleProtagonistName} (Ele)`}
-              </strong>
-              .
-            </p>
-            {secondaryCharacters.length > 0 && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                {secondaryCharacters.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`btn btn-sm ${
-                      extraPovName.toLowerCase() === c.name.toLowerCase()
-                        ? 'btn-wine'
-                        : 'btn-secondary'
-                    }`}
-                    onClick={() => {
-                      setExtraPovName(c.name);
-                      setExtraPovRoleDesc(c.role);
-                    }}
-                  >
-                    {c.name}
-                  </button>
-                ))}
+      {/* PAINEL RÁPIDO DE CONTINUAÇÃO (BOTÃO CONTINUAR + POV + INSTRUÇÕES JUNTOS!) */}
+      {sheetOpen && (
+        <div
+          className="continuation-sheet-backdrop"
+          onClick={() => setSheetOpen(false)}
+        >
+          <div
+            className="continuation-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Continuar história"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sheet-handle" />
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+                marginBottom: 12,
+              }}
+            >
+              <div>
+                <h3
+                  style={{
+                    margin: 0,
+                    fontFamily: 'var(--font-display)',
+                    fontSize: '1.42rem',
+                    color: 'var(--accent-wine)',
+                  }}
+                >
+                  {story.chapters.length === 0
+                    ? 'Começar Capítulo 1'
+                    : `Continuar — Capítulo ${story.chapters.length + 1}`}
+                </h3>
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                  Ela: {povPlan.femaleChapterCount} cap. · Ele: {povPlan.maleChapterCount} cap.
+                  {povPlan.extraChapterCount > 0 ? ` · Extras: ${povPlan.extraChapterCount}` : ''}
+                  {povPlan.missingProtagonistRole && story.chapters.length > 0
+                    ? ` · ${
+                        povPlan.missingProtagonistRole === 'protagonista_ela'
+                          ? povPlan.femaleProtagonistName
+                          : povPlan.maleProtagonistName
+                      } ainda não narrou`
+                    : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="Fechar painel"
+                onClick={() => setSheetOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* 1. Escolha flexível de POV (sem alternância obrigatória) */}
+            <div className="field" style={{ marginBottom: 10 }}>
+              <label>Ponto de vista deste capítulo (escolha livre)</label>
+              <div className="pov-choice-grid">
+                <button
+                  type="button"
+                  className={`pov-choice-btn ${preferredPovRole === 'auto' ? 'selected' : ''}`}
+                  onClick={() => setPreferredPovRole('auto')}
+                >
+                  <strong>IA escolhe (livre)</strong>
+                  <small>Melhor olhar para a cena, sem sequência fixa</small>
+                </button>
+                <button
+                  type="button"
+                  className={`pov-choice-btn ${preferredPovRole === 'protagonista_ela' ? 'selected' : ''}`}
+                  onClick={() => setPreferredPovRole('protagonista_ela')}
+                >
+                  <strong>{povPlan.femaleProtagonistName} (Ela)</strong>
+                  <small>1ª pessoa · pensamentos e emoções dela</small>
+                </button>
+                <button
+                  type="button"
+                  className={`pov-choice-btn ${preferredPovRole === 'protagonista_ele' ? 'selected' : ''}`}
+                  onClick={() => setPreferredPovRole('protagonista_ele')}
+                >
+                  <strong>{povPlan.maleProtagonistName} (Ele)</strong>
+                  <small>{formatPovPersonLabel(resolveMalePovPerson(story.pov))} · perspectiva dele</small>
+                </button>
+                <button
+                  type="button"
+                  className={`pov-choice-btn ${preferredPovRole === 'extra' ? 'selected' : ''}`}
+                  onClick={() => setPreferredPovRole('extra')}
+                >
+                  <strong>Personagem Extra</strong>
+                  <small>Amiga, irmão, antagonista ou familiar</small>
+                </button>
+              </div>
+            </div>
+
+            {/* Campos do personagem secundário quando Extra estiver selecionado */}
+            {preferredPovRole === 'extra' && (
+              <div className="card-blush" style={{ marginBottom: 12 }}>
+                {secondaryCharacters.length > 0 && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+                    {secondaryCharacters.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className={`btn btn-sm ${
+                          extraPovName.toLowerCase() === c.name.toLowerCase()
+                            ? 'btn-wine'
+                            : 'btn-secondary'
+                        }`}
+                        onClick={() => {
+                          setExtraPovName(c.name);
+                          setExtraPovRoleDesc(c.role);
+                        }}
+                      >
+                        {c.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="grid-2" style={{ gap: 8 }}>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Nome do personagem</label>
+                    <input
+                      className="input"
+                      placeholder="Ex.: melhor amiga, irmão, antagonista..."
+                      value={extraPovName}
+                      onChange={(e) => setExtraPovName(e.target.value)}
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Narração</label>
+                    <select
+                      className="select"
+                      value={extraPovPerson}
+                      onChange={(e) => setExtraPovPerson(e.target.value as ChapterPovPerson)}
+                    >
+                      <option value="terceira_pessoa_limitada">3ª pessoa limitada</option>
+                      <option value="primeira_pessoa">1ª pessoa</option>
+                    </select>
+                  </div>
+                </div>
               </div>
             )}
-            <div className="grid-2" style={{ gap: 8 }}>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Nome do personagem</label>
+
+            {/* 2. Campo de instruções adicionais */}
+            <div className="field" style={{ marginBottom: 8 }}>
+              <label>Instruções adicionais (opcional)</label>
+              <textarea
+                className="textarea"
+                style={{ minHeight: 84 }}
+                placeholder="Dê alguma ideia, cena, diálogo ou ajuste — ou deixe em branco para a IA continuar naturalmente..."
+                value={directionText}
+                onChange={(e) => setDirectionText(e.target.value)}
+              />
+            </div>
+
+            {/* 3. Mesmo acontecimento sob outra perspectiva */}
+            {story.chapters.length > 0 && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  marginBottom: 10,
+                  fontSize: '0.83rem',
+                  color: 'var(--text-secondary)',
+                  cursor: 'pointer',
+                }}
+              >
                 <input
-                  className="input"
-                  placeholder="Ex.: Sirius, melhor amiga, antagonista..."
-                  value={extraPovName}
-                  onChange={(e) => setExtraPovName(e.target.value)}
+                  type="checkbox"
+                  checked={revisitPreviousScene}
+                  onChange={(e) => setRevisitPreviousScene(e.target.checked)}
                 />
-              </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Narração do capítulo extra</label>
-                <select
-                  className="select"
-                  value={extraPovPerson}
-                  onChange={(e) => setExtraPovPerson(e.target.value as ChapterPovPerson)}
-                >
-                  <option value="terceira_pessoa_limitada">3ª pessoa limitada</option>
-                  <option value="primeira_pessoa">1ª pessoa</option>
-                </select>
-              </div>
-            </div>
-          </div>
-        )}
+                Mostrar o mesmo acontecimento do capítulo anterior sob outra perspectiva
+              </label>
+            )}
 
-        <textarea
-          className="textarea"
-          style={{ minHeight: 82 }}
-          placeholder="Opcional: dê alguma ideia, acontecimento ou ajuste para o próximo capítulo — ou deixe em branco para a IA continuar naturalmente..."
-          value={directionText}
-          onChange={(e) => setDirectionText(e.target.value)}
-        />
-
-        {/* Opção de revisitar o mesmo acontecimento sob outra perspectiva */}
-        {story.chapters.length > 0 && (
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              marginTop: 10,
-              fontSize: '0.84rem',
-              color: 'var(--text-secondary)',
-              cursor: 'pointer',
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={revisitPreviousScene}
-              onChange={(e) => setRevisitPreviousScene(e.target.checked)}
-            />
-            Mostrar o mesmo acontecimento do capítulo anterior pelo olhar de{' '}
-            <strong>{activePlan.characterName}</strong>
-          </label>
-        )}
-
-        <div style={{ marginTop: 8 }}>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowAdvancedDirection((v) => !v)}
-          >
-            {showAdvancedDirection ? 'Ocultar opções avançadas' : '+ Tipo de comando ou salto temporal'}
-          </button>
-        </div>
-
-        {showAdvancedDirection && (
-          <div className="card-blush" style={{ marginTop: 12 }}>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
-              {(
-                [
-                  ['direcao', 'Direção suave'],
-                  ['acontecimento', 'Acontecimento'],
-                  ['correcao', 'Correção'],
-                ] as Array<[DirectionKind, string]>
-              ).map(([kind, label]) => (
-                <button
-                  key={kind}
-                  type="button"
-                  className={`btn btn-sm ${directionKind === kind ? 'btn-wine' : 'btn-secondary'}`}
-                  onClick={() => setDirectionKind(kind)}
-                >
-                  {label}
-                </button>
-              ))}
+            {/* Opções avançadas (tipo de comando + salto temporal) */}
+            <div style={{ marginBottom: 8 }}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowAdvancedDirection((v) => !v)}
+              >
+                {showAdvancedDirection ? 'Ocultar opções avançadas' : '+ Tipo de comando ou salto temporal'}
+              </button>
             </div>
 
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setShowTimeSkip((v) => !v)}
-            >
-              <Clock size={14} />
-              {showTimeSkip ? 'Cancelar salto temporal' : 'Avançar no tempo (salto temporal)'}
-            </button>
-
-            {showTimeSkip && (
-              <div style={{ marginTop: 10 }}>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <input
-                    className="input"
-                    style={{ flex: '1 1 200px' }}
-                    placeholder='Ex.: "Avançar 2 meses"'
-                    value={timeSkipInput}
-                    onChange={(e) => {
-                      setTimeSkipInput(e.target.value);
-                      setTimeSkipValidation(null);
-                    }}
-                  />
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={handleValidateSkip}>
-                    Validar cronologia
-                  </button>
+            {showAdvancedDirection && (
+              <div className="card-blush" style={{ marginBottom: 12 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+                  {(
+                    [
+                      ['direcao', 'Direção suave'],
+                      ['acontecimento', 'Acontecimento'],
+                      ['correcao', 'Correção'],
+                    ] as Array<[DirectionKind, string]>
+                  ).map(([kind, label]) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      className={`btn btn-sm ${directionKind === kind ? 'btn-wine' : 'btn-secondary'}`}
+                      onClick={() => setDirectionKind(kind)}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
-                {timeSkipValidation && (
-                  <div style={{ marginTop: 8, fontSize: '0.83rem' }}>
-                    {timeSkipValidation.warnings.map((w, i) => (
-                      <div key={i} style={{ color: 'var(--accent-wine)', marginBottom: 4 }}>
-                        • {w}
+
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowTimeSkip((v) => !v)}
+                >
+                  <Clock size={14} />
+                  {showTimeSkip ? 'Cancelar salto temporal' : 'Avançar no tempo (salto temporal)'}
+                </button>
+
+                {showTimeSkip && (
+                  <div style={{ marginTop: 10 }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <input
+                        className="input"
+                        style={{ flex: '1 1 200px' }}
+                        placeholder='Ex.: "Avançar 2 meses"'
+                        value={timeSkipInput}
+                        onChange={(e) => {
+                          setTimeSkipInput(e.target.value);
+                          setTimeSkipValidation(null);
+                        }}
+                      />
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleValidateSkip}>
+                        Validar cronologia
+                      </button>
+                    </div>
+                    {timeSkipValidation && (
+                      <div style={{ marginTop: 8, fontSize: '0.83rem' }}>
+                        {timeSkipValidation.warnings.map((w, i) => (
+                          <div key={i} style={{ color: 'var(--accent-wine)', marginBottom: 4 }}>
+                            • {w}
+                          </div>
+                        ))}
+                        {timeSkipValidation.requiresConfirmation && (
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                            <input
+                              type="checkbox"
+                              checked={timeSkipConfirmed}
+                              onChange={(e) => setTimeSkipConfirmed(e.target.checked)}
+                            />
+                            Confirmo este salto respeitando as etapas atuais.
+                          </label>
+                        )}
                       </div>
-                    ))}
-                    {timeSkipValidation.requiresConfirmation && (
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={timeSkipConfirmed}
-                          onChange={(e) => setTimeSkipConfirmed(e.target.checked)}
-                        />
-                        Confirmo este salto respeitando as etapas atuais.
-                      </label>
                     )}
                   </div>
                 )}
               </div>
             )}
-          </div>
-        )}
 
-        {/* Erro sempre visível BEM AQUI perto do botão! */}
-        {errorBanner && (
-          <div className="banner banner-error" style={{ marginTop: 14, marginBottom: 0 }}>
-            <div>{errorBanner.msg}</div>
-            {errorBanner.needsSetup && (
-              <button className="btn btn-secondary btn-sm" onClick={() => onNavigate('/configuracoes')}>
-                Configurar IA
-              </button>
+            {errorBanner && (
+              <div className="banner banner-error" style={{ marginBottom: 12 }}>
+                <div>{errorBanner.msg}</div>
+                {errorBanner.needsSetup && (
+                  <button className="btn btn-secondary btn-sm" onClick={() => onNavigate('/configuracoes')}>
+                    Configurar IA
+                  </button>
+                )}
+              </div>
             )}
-          </div>
-        )}
 
-        <div style={{ marginTop: 14 }}>
-          <button
-            id="generate-next-chapter-btn"
-            className="btn btn-primary"
-            style={{ width: '100%', padding: '14px 20px', fontSize: '0.95rem' }}
-            disabled={
-              generating ||
-              (showTimeSkip && Boolean(timeSkipValidation?.requiresConfirmation) && !timeSkipConfirmed)
-            }
-            onClick={() => handleGenerateNextChapter()}
-          >
-            <Feather size={17} />
-            {generating
-              ? `Escrevendo Capítulo ${story.chapters.length + 1}… (pode levar ~20s)`
-              : story.chapters.length === 0
-                ? 'Escrever Capítulo 1 — POV Dela (1ª pessoa)'
-                : chapterPovMode === 'extra'
-                  ? `Escrever Capítulo Extra${extraPovName.trim() ? ` — POV de ${extraPovName.trim()}` : ''}`
-                  : mandatoryPlan.nextRequiredRole === 'protagonista_ela'
-                    ? `Continuar — Capítulo ${story.chapters.length + 1} (POV Dela · 1ª pessoa)`
-                    : `Continuar — Capítulo ${story.chapters.length + 1} (POV Dele · ${formatPovPersonLabel(
-                        resolveMalePovPerson(story.pov)
-                      )})`}
-          </button>
+            <button
+              id="generate-next-chapter-btn"
+              type="button"
+              className="btn btn-primary"
+              style={{ width: '100%', padding: '14px 20px', fontSize: '0.95rem' }}
+              disabled={
+                submittingJob ||
+                isJobActive ||
+                (showTimeSkip && Boolean(timeSkipValidation?.requiresConfirmation) && !timeSkipConfirmed)
+              }
+              onClick={() => handleStartBackgroundGeneration()}
+            >
+              <Feather size={17} />
+              {submittingJob
+                ? 'Iniciando em segundo plano…'
+                : story.chapters.length === 0
+                  ? 'Escrever Capítulo 1 (em segundo plano)'
+                  : `Continuar — Capítulo ${story.chapters.length + 1}`}
+            </button>
+            <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textAlign: 'center', margin: '8px 0 0' }}>
+              A escrita continua no servidor mesmo se você sair da tela, minimizar ou fechar o navegador.
+            </p>
+          </div>
         </div>
-      </section>
+      )}
     </div>
   );
 };

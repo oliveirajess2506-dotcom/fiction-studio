@@ -569,10 +569,10 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
                   value={pov}
                   onChange={(e) => setPov(e.target.value as PointOfView)}
                 >
-                  <option value="terceira_pessoa_limitada">3ª pessoa limitada (Ela sempre em 1ª)</option>
-                  <option value="primeira_pessoa">1ª pessoa (Ela e Ele em 1ª)</option>
+                  <option value="terceira_pessoa_limitada">3ª pessoa limitada (Ela em 1ª · livre)</option>
+                  <option value="primeira_pessoa">1ª pessoa (Ela e Ele em 1ª · livre)</option>
                   <option value="terceira_pessoa_onisciente">3ª pessoa</option>
-                  <option value="alternado">Alternado (Ela 1ª / Ele 3ª)</option>
+                  <option value="alternado">Flexível (Ela 1ª / Ele 3ª)</option>
                 </select>
               </div>
             </div>

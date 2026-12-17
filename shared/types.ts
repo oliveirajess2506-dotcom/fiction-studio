@@ -145,6 +145,7 @@ export interface IllustrationSuggestion {
 }
 
 export type ChapterPovRole = 'protagonista_ela' | 'protagonista_ele' | 'extra';
+export type ChapterPovChoice = 'auto' | ChapterPovRole;
 export type ChapterPovPerson = 'primeira_pessoa' | 'terceira_pessoa_limitada';
 
 export interface ExtraPovSuggestion {
@@ -157,13 +158,26 @@ export interface ExtraPovSuggestion {
 }
 
 export interface NextPovPlan {
-  nextRequiredRole: 'protagonista_ela' | 'protagonista_ele';
-  effectiveRole: ChapterPovRole;
+  /** Escolha feita pela usuária ou 'auto' (IA escolhe o melhor POV sem sequência rígida) */
+  selectionMode: ChapterPovChoice;
+  /** Papel efetivo para este capítulo ('auto' deixa a IA decidir livremente entre os protagonistas) */
+  effectiveRole: ChapterPovChoice;
+  /** Pessoa gramatical quando o papel está fixado (para 'auto', Ela = 1ª e Ele = story.pov) */
   effectivePerson: ChapterPovPerson;
+  /** Nome detectado do narrador (ou rótulo descritivo) */
   characterName: string;
+  /** Nomes detectados dos dois protagonistas */
   femaleProtagonistName: string;
   maleProtagonistName: string;
-  lastRequiredRole: 'protagonista_ela' | 'protagonista_ele' | null;
+  /** Contagens atuais para garantir que ambos os protagonistas sejam desenvolvidos (sem ordem rígida) */
+  femaleChapterCount: number;
+  maleChapterCount: number;
+  extraChapterCount: number;
+  /** Indica se algum dos protagonistas ainda não teve nenhum capítulo narrado */
+  missingProtagonistRole: 'protagonista_ela' | 'protagonista_ele' | null;
+  /** Sugestão suave (não obrigatória) quando em modo automático */
+  recommendedRole: 'protagonista_ela' | 'protagonista_ele';
+  /** Último POV exibido (para referência) */
   lastChapterPovLabel: string | null;
   isExtraChapter: boolean;
 }
@@ -393,10 +407,15 @@ export interface AIUsageSummary {
 export interface GenerationJob {
   id: string;
   storyId: string;
+  storyTitle?: string | null;
   chapterId?: string | null;
+  resultChapterId?: string | null;
+  resultChapterNumber?: number | null;
   operation: string;
-  status: 'running' | 'completed' | 'interrupted' | 'failed';
+  status: 'queued' | 'running' | 'completed' | 'interrupted' | 'failed';
   promptSummary: string;
+  inputPayload?: string | null;
+  idempotencyKey?: string | null;
   partialOutput?: string | null;
   errorMessage?: string | null;
   createdAt: string;
