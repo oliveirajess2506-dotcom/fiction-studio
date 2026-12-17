@@ -60,7 +60,7 @@ export const SettingsPage: React.FC<Props> = ({
     providerStatus?.activeProvider || 'gemini'
   );
   const [activeModel, setActiveModel] = useState(
-    providerStatus?.activeModel || 'gemini-3.8-flash'
+    providerStatus?.activeModel || 'gemini-3.6-flash'
   );
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [openaiApiKey, setOpenaiApiKey] = useState('');
@@ -303,7 +303,7 @@ export const SettingsPage: React.FC<Props> = ({
               <label>Modelo de texto ativo</label>
               <input
                 className="input"
-                placeholder="Ex.: gemini-2.5-pro, gpt-4.1, claude-sonnet-4-20250514"
+                placeholder="Ex.: gemini-3.6-flash, gemini-3.5-flash-lite, gemini-3.8-flash"
                 value={activeModel}
                 onChange={(e) => setActiveModel(e.target.value)}
               />

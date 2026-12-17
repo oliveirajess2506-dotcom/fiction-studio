@@ -1041,7 +1041,8 @@ Notas breves para ===METADADOS=== (JSON em uma linha ou compacto após terminar 
         temperature: mode === 'quick_scene' ? 0.85 : 0.88,
         maxTokens: mode === 'quick_scene' ? 2800 : 6500,
         expectJson: false,
-        firstByteTimeoutMs: mode === 'quick_scene' ? 18_000 : 22_000,
+        fastMode: mode === 'quick_scene',
+        firstByteTimeoutMs: mode === 'quick_scene' ? 35_000 : 45_000,
         onStatus: (statusMessage) => {
           emitProgress({
             stage: 'preparing',
@@ -1563,6 +1564,7 @@ Retorne APENAS JSON válido:
       temperature: 0.8,
       maxTokens: 2048,
       expectJson: true,
+      fastMode: true,
     },
     { operation: 'conversational_setup' }
   );

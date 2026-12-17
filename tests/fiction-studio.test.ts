@@ -5,6 +5,10 @@ import { describe, expect, it, afterAll } from 'vitest';
 import JSZip from 'jszip';
 import { FictionDatabase } from '../server/db/database.js';
 import {
+  GEMINI_OVERLOAD_FALLBACKS,
+  normalizeGeminiTextModel,
+} from '../server/services/ai/providers.js';
+import {
   auditContentSafety,
   buildNarrativeSystemPrompt,
   computeNextPovPlan,
@@ -1063,5 +1067,15 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
     );
     expect(db.expireStaleGenerationJobs(0)).toBeGreaterThanOrEqual(1);
     expect(db.getGenerationJob(user.id, zombie.id)?.status).toBe('failed');
+
+    // 7. Modelos Gemini ativos e migração automática de modelos descontinuados (2.5-flash / 3.8-flash-lite)
+    expect(normalizeGeminiTextModel('')).toBe('gemini-3.6-flash');
+    expect(normalizeGeminiTextModel('gemini-2.5-pro')).toBe('gemini-3.6-flash');
+    expect(normalizeGeminiTextModel('gemini-2.5-flash')).toBe('gemini-3.5-flash-lite');
+    expect(normalizeGeminiTextModel('gemini-3.8-flash-lite')).toBe('gemini-3.5-flash-lite');
+    expect(GEMINI_OVERLOAD_FALLBACKS).toContain('gemini-3.6-flash');
+    expect(GEMINI_OVERLOAD_FALLBACKS).toContain('gemini-3.5-flash-lite');
+    expect(GEMINI_OVERLOAD_FALLBACKS).not.toContain('gemini-2.5-flash');
+    expect(GEMINI_OVERLOAD_FALLBACKS).not.toContain('gemini-3.8-flash-lite');
   });
 });

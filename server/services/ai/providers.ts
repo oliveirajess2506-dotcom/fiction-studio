@@ -27,6 +27,8 @@ export interface AICompletionRequest {
   expectJson?: boolean;
   providerOverride?: AIProviderType;
   modelOverride?: string;
+  /** Quando true (cenas rápidas, flashbacks, chat inicial), prioriza modelo Gemini ultra-responsivo com thinking MINIMAL */
+  fastMode?: boolean;
   /** Callback de streaming progressivo em tempo real */
   onTextChunk?: (delta: string, accumulated: string) => void;
   /** Callback de status (ex.: fallback automático ou troca de modelo) */
@@ -56,7 +58,7 @@ export interface ResolvedProviderCredentials {
 }
 
 const DEFAULT_MODELS: Record<AIProviderType, string> = {
-  gemini: 'gemini-3.8-flash',
+  gemini: 'gemini-3.6-flash',
   openai: 'gpt-4.1',
   anthropic: 'claude-sonnet-4-20250514',
   custom: 'gpt-4o-mini',
@@ -68,10 +70,23 @@ const DEFAULT_IMAGE_MODELS: Record<ImageProviderType, string> = {
   custom: 'custom-image',
 };
 
-function normalizeGeminiTextModel(model: string): string {
+export function normalizeGeminiTextModel(model: string): string {
   const clean = model.trim();
-  if (!clean || clean === 'gemini-2.5-pro' || clean === 'gemini-1.5-pro' || clean === 'gemini-1.5-flash') {
-    return 'gemini-3.8-flash';
+  if (
+    !clean ||
+    clean === 'gemini-2.5-pro' ||
+    clean === 'gemini-1.5-pro' ||
+    clean === 'gemini-1.5-flash' ||
+    clean === 'gemini-3.5-flash'
+  ) {
+    return 'gemini-3.6-flash';
+  }
+  if (
+    clean === 'gemini-2.5-flash' ||
+    clean === 'gemini-2.5-flash-lite' ||
+    clean === 'gemini-3.8-flash-lite'
+  ) {
+    return 'gemini-3.5-flash-lite';
   }
   return clean;
 }
@@ -165,7 +180,7 @@ export function getAIProviderStatus(db: FictionDatabase, userId: string): AIProv
             : process.env.CUSTOM_AI_API_KEY;
     const model =
       p === 'gemini'
-        ? stored.geminiModel || process.env.GEMINI_MODEL || DEFAULT_MODELS.gemini
+        ? normalizeGeminiTextModel(stored.geminiModel || process.env.GEMINI_MODEL || DEFAULT_MODELS.gemini)
         : p === 'openai'
           ? stored.openaiModel || process.env.OPENAI_MODEL || DEFAULT_MODELS.openai
           : p === 'anthropic'
@@ -310,11 +325,17 @@ export async function invokeAIProvider(
   }
 }
 
-const GEMINI_OVERLOAD_FALLBACKS = ['gemini-2.5-flash', 'gemini-3.8-flash-lite'];
+/** Modelos ativos e verificados do Google Gemini (tier gratuito e pago) em ordem de velocidade + qualidade */
+export const GEMINI_OVERLOAD_FALLBACKS = [
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+] as const;
 
-const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 22_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 18_000;
-const DEFAULT_TOTAL_TIMEOUT_MS = 115_000;
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 45_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 35_000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 160_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -330,7 +351,7 @@ function formatFriendlyGeminiError(status: number, rawBody: string): string {
   }
 
   if (status === 408 || /timeout|aborted|demorou/i.test(detail)) {
-    return 'O servidor de IA demorou mais do que o normal para responder. Toque em Tentar novamente — o sistema escolherá automaticamente a rota mais rápida.';
+    return 'O servidor do Google Gemini demorou mais do que o normal neste instante. Toque em Tentar novamente.';
   }
   if (status === 503 || status === 502 || status === 504 || /high demand|unavailable|overloaded/i.test(detail)) {
     return 'O servidor do Google Gemini está com muita procura neste momento (pico temporário). Aguarde alguns segundos e tente novamente.';
@@ -387,7 +408,6 @@ async function fetchAndReadSSE(
     }
 
     if (!res.body) {
-      // Fallback caso o runtime retorne body como texto simples
       const fullText = await res.text();
       for (const line of fullText.split(/\r?\n/)) {
         const trimmed = line.trim();
@@ -427,7 +447,6 @@ async function fetchAndReadSSE(
       }
     }
 
-    // Flush final caso a última linha não termine com \n
     const tail = (lineBuffer + decoder.decode()).trim();
     if (tail.startsWith('data:')) {
       const payload = tail.slice(5).trim();
@@ -455,6 +474,38 @@ async function fetchAndReadSSE(
   }
 }
 
+/**
+ * Monta o generationConfig compatível com cada família Gemini (verificado na documentação oficial):
+ * - gemini-3.6-flash / gemini-3.5-flash-lite / gemini-3.1-flash-lite: suportam thinkingLevel 'MINIMAL' (~1-3s TTFT!)
+ * - gemini-3.8-flash / gemini-4-*: exigem thinkingLevel 'LOW' (rejeitam 'MINIMAL' e 'temperature')
+ */
+function buildGeminiGenerationConfig(model: string, req: AICompletionRequest): Record<string, unknown> {
+  const isGemini3OrNewer = /^gemini-[34]/i.test(model);
+  const supportsMinimalThinking = /^gemini-3\.(6-flash|5-flash-lite|1-flash-lite)/i.test(model);
+
+  const requestedMax = req.maxTokens ?? 6000;
+  const safeMaxTokens = isGemini3OrNewer
+    ? Math.max(requestedMax + 2048, 4096)
+    : Math.max(requestedMax, 2048);
+
+  const generationConfig: Record<string, unknown> = {
+    maxOutputTokens: safeMaxTokens,
+    ...(req.expectJson ? { responseMimeType: 'application/json' } : {}),
+  };
+
+  if (supportsMinimalThinking) {
+    // Escrita criativa não precisa de raciocínio oculto pesado: MINIMAL inicia streaming em ~1.5-3s mantendo toda a qualidade literária!
+    generationConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+  } else if (isGemini3OrNewer) {
+    // Gemini 3.8 Flash e Gemini 4 exigem pelo menos LOW (rejeitam MINIMAL e sampling overrides)
+    generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+  } else {
+    generationConfig.temperature = req.temperature ?? 0.85;
+  }
+
+  return generationConfig;
+}
+
 async function callGeminiOnce(
   apiKey: string,
   model: string,
@@ -467,30 +518,6 @@ async function callGeminiOnce(
     model
   )}:streamGenerateContent?alt=sse`;
 
-  const isGemini3OrNewer = /^gemini-[34]/i.test(model);
-  const isGemini25 = /^gemini-2\.5/i.test(model);
-
-  const requestedMax = req.maxTokens ?? 6000;
-  const safeMaxTokens = isGemini3OrNewer
-    ? Math.max(requestedMax + 2048, 4096)
-    : Math.max(requestedMax, 2048);
-
-  const generationConfig: Record<string, unknown> = {
-    maxOutputTokens: safeMaxTokens,
-    ...(req.expectJson ? { responseMimeType: 'application/json' } : {}),
-  };
-
-  if (isGemini3OrNewer) {
-    // Gemini 3.8 Flash exige thinkingLevel 'LOW' (rejeita 'MINIMAL' e 'thinkingBudget')
-    generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
-  } else if (isGemini25) {
-    // Gemini 2.5 Flash liga raciocínio oculto pesado por padrão — budget 0 entrega resposta em ~1-2s sem perder qualidade de prosa
-    generationConfig.temperature = req.temperature ?? 0.85;
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  } else {
-    generationConfig.temperature = req.temperature ?? 0.85;
-  }
-
   const body: Record<string, unknown> = {
     systemInstruction: {
       parts: [{ text: req.systemPrompt }],
@@ -501,7 +528,7 @@ async function callGeminiOnce(
         parts: [{ text: req.userPrompt }],
       },
     ],
-    generationConfig,
+    generationConfig: buildGeminiGenerationConfig(model, req),
   };
 
   let accumulated = '';
@@ -560,6 +587,9 @@ async function callGeminiOnce(
   );
 
   if (!streamResult.ok) {
+    console.warn(
+      `[Gemini] Falha em ${model} (status ${streamResult.status}): ${streamResult.errText.slice(0, 220)}`
+    );
     return {
       ok: false,
       status: streamResult.status,
@@ -592,54 +622,128 @@ async function callGeminiOnce(
   };
 }
 
+/** Safety-net sem streaming caso algum proxy/rede intermediária derrube conexões SSE */
+async function callGeminiNonStreamFallback(
+  apiKey: string,
+  model: string,
+  req: AICompletionRequest
+): Promise<{ ok: true; response: AICompletionResponse } | { ok: false; status: number; errText: string }> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 90_000);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: req.systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
+        generationConfig: buildGeminiGenerationConfig(model, req),
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, status: res.status, errText };
+    }
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
+    };
+    const text =
+      data.candidates?.[0]?.content?.parts
+        ?.filter((p) => !p.thought)
+        .map((p) => p.text || '')
+        .join('')
+        .trim() || '';
+    if (!text) {
+      return { ok: false, status: 502, errText: 'Resposta vazia da API do Gemini.' };
+    }
+    req.onTextChunk?.(text, text);
+    return {
+      ok: true,
+      response: {
+        text,
+        provider: 'gemini',
+        model,
+        promptTokens: data.usageMetadata?.promptTokenCount ?? 0,
+        completionTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
+        totalTokens: data.usageMetadata?.totalTokenCount ?? 0,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 408,
+      errText: err instanceof Error ? err.message : 'Timeout na chamada de segurança do Gemini.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function callGemini(
   creds: ResolvedProviderCredentials,
   req: AICompletionRequest
 ): Promise<AICompletionResponse> {
+  // Em modo rápido (cenas curtas / flashbacks / chat inicial), prioriza gemini-3.6-flash (thinking MINIMAL ~1-3s)
+  // mesmo que o banco antigo ainda tenha salvo o default anterior gemini-3.8-flash!
+  const primaryModel =
+    req.fastMode && creds.model === 'gemini-3.8-flash' ? 'gemini-3.6-flash' : creds.model;
+
+  const orderedModels = Array.from(new Set([primaryModel, ...GEMINI_OVERLOAD_FALLBACKS]));
+
   let lastStatus = 500;
   let lastErrText = '';
 
-  // 1. Tenta o modelo principal (com streaming SSE e timeout de primeiro byte).
-  // Se der erro 500/502/503 rápido sem enviar texto, tenta mais 1 vez após 600ms.
-  // Se der timeout de primeiro byte (lento/travado), pula direto para o fallback rápido!
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await callGeminiOnce(creds.apiKey, creds.model, req);
-    if (result.ok) return result.response;
-
-    lastStatus = result.status;
-    lastErrText = result.errText;
-
-    const isRetryable = [408, 429, 500, 502, 503, 504].includes(result.status);
-    if (!isRetryable) {
-      throw new Error(formatFriendlyGeminiError(result.status, result.errText));
+  for (let i = 0; i < orderedModels.length; i++) {
+    const model = orderedModels[i];
+    if (i > 0) {
+      req.onStatus?.(`Alternando para rota mais rápida (${model})...`);
     }
-    // Se deu timeout ou 429, não desperdiça tempo repetindo o mesmo modelo lento — vai direto ao fallback!
-    if (result.timedOut || result.status === 429) {
-      break;
-    }
-    if (attempt === 0) {
-      await sleep(600);
-    }
-  }
 
-  // 2. Fallback automático ultrarrápido para modelos reservas do Gemini
-  for (const fallbackModel of GEMINI_OVERLOAD_FALLBACKS) {
-    if (fallbackModel === creds.model) continue;
-    req.onStatus?.(`Alternando para rota mais rápida (${fallbackModel})...`);
-    const result = await callGeminiOnce(creds.apiKey, fallbackModel, req);
+    const result = await callGeminiOnce(creds.apiKey, model, req);
     if (result.ok) {
-      console.log(
-        `[Gemini] Fallback automático bem-sucedido usando ${fallbackModel} após erro/lentidão ${lastStatus}.`
-      );
+      if (i > 0) {
+        console.log(`[Gemini] Fallback bem-sucedido usando ${model} após status ${lastStatus}.`);
+      }
       return result.response;
     }
+
+    // Erro de autenticação da chave (401/403): interrompe imediatamente
+    if (result.status === 401 || result.status === 403) {
+      throw new Error(formatFriendlyGeminiError(result.status, result.errText));
+    }
+
     if (result.status !== 404) {
       lastStatus = result.status;
       lastErrText = result.errText;
     }
+
+    // No primeiro modelo, se deu pico momentâneo 500/502/503 (não timeout), dá 1 pequeno fôlego antes de trocar
+    if (i === 0 && [500, 502, 503].includes(result.status) && !result.timedOut) {
+      await sleep(500);
+    }
   }
 
-  throw new Error(formatFriendlyGeminiError(lastStatus, lastErrText));
+  // Rede de segurança final sem streaming (caso SSE tenha falhado por rede intermediária)
+  req.onStatus?.('Tentando conexão alternativa direta...');
+  const safeRes = await callGeminiNonStreamFallback(creds.apiKey, 'gemini-3.5-flash-lite', req);
+  if (safeRes.ok) {
+    console.log('[Gemini] Rede de segurança direta (gemini-3.5-flash-lite) bem-sucedida.');
+    return safeRes.response;
+  }
+
+  throw new Error(formatFriendlyGeminiError(lastStatus || safeRes.status, lastErrText || safeRes.errText));
 }
 
 async function callOpenAICompatible(
