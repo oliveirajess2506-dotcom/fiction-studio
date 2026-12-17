@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
   Edit3,
   Eye,
   Feather,
@@ -18,6 +19,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Upload,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -504,6 +506,79 @@ export const ReadingPage: React.FC<Props> = ({
       onNotify(err instanceof Error ? err.message : 'Erro ao gerar ilustração.');
     } finally {
       setGeneratingIllust(false);
+    }
+  };
+
+  const [uploadingIllust, setUploadingIllust] = useState(false);
+  const chapterIllustInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleCopyIllustrationPrompt = async () => {
+    const sug = currentChapter?.activeVersion.illustrationSuggestion;
+    if (!sug) return;
+    const matchedChars = story.characters.filter((c) =>
+      sug.characterNames.some((n) => n.toLowerCase().includes(c.name.toLowerCase()))
+    );
+    const visualLines = matchedChars
+      .map((c) => {
+        const vp = c.visualProfile;
+        const traits = [
+          vp.hair && `cabelo ${vp.hair}`,
+          vp.eyeColor && `olhos ${vp.eyeColor}`,
+          vp.skinTone && `pele ${vp.skinTone}`,
+          vp.physicalTraits,
+          vp.signatureClothing,
+          vp.distinctiveElements,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        return traits ? `- ${c.name}: ${traits}` : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+
+    const promptText = [
+      `Ilustração digital 2D semi-realista estilo capa de romance editorial / webtoon sofisticado, traços delicados, pintura digital com sombras e iluminação suaves, cenário detalhado. NÃO usar fotografia, NÃO parecer foto real, NÃO usar 3D, NÃO usar cartoon infantil, sem texto na imagem.`,
+      `Cena (${sug.title}): ${sug.sceneSummary}`,
+      visualLines ? `Aparência dos personagens:\n${visualLines}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      await navigator.clipboard.writeText(promptText);
+      onNotify('Prompt copiado! Cole no app do Gemini para gerar grátis e depois toque em "Enviar imagem".');
+    } catch {
+      onNotify('Não foi possível copiar automaticamente. Selecione o texto da cena acima.');
+    }
+  };
+
+  const handleUploadChapterIllustration = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const sug = currentChapter?.activeVersion.illustrationSuggestion;
+    if (!file || !currentChapter || !sug) return;
+    setUploadingIllust(true);
+    try {
+      const formData = new FormData();
+      formData.append('image', file);
+      formData.append('purpose', 'gallery');
+      formData.append('type', sug.type || 'cena_importante');
+      formData.append('title', sug.title);
+      formData.append('chapterId', currentChapter.id);
+      const res = await api.uploadIllustration(story.id, formData);
+      await api.updateChapterVersion(story.id, currentChapter.id, currentChapter.activeVersionId, {
+        illustrationSuggestion: {
+          ...sug,
+          status: 'generated',
+          illustrationId: res.illustration?.id,
+        },
+      });
+      await onRefresh();
+      onNotify('Ilustração adicionada ao capítulo e salva na Galeria!');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Erro ao enviar imagem.');
+    } finally {
+      setUploadingIllust(false);
     }
   };
 
@@ -1001,14 +1076,39 @@ export const ReadingPage: React.FC<Props> = ({
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
               <button
+                type="button"
                 className="btn btn-primary btn-sm"
-                disabled={generatingIllust}
+                disabled={generatingIllust || uploadingIllust}
                 onClick={handleAcceptIllustrationSuggestion}
               >
                 <ImageIcon size={14} />
                 {generatingIllust ? 'Pintando...' : 'Gerar ilustração 2D'}
               </button>
-              <button className="btn btn-ghost btn-sm" onClick={handleDismissIllustrationSuggestion}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleCopyIllustrationPrompt}
+              >
+                <Copy size={14} />
+                Copiar prompt
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={uploadingIllust}
+                onClick={() => chapterIllustInputRef.current?.click()}
+              >
+                <Upload size={14} />
+                {uploadingIllust ? 'Enviando...' : 'Enviar imagem'}
+              </button>
+              <input
+                ref={chapterIllustInputRef}
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={handleUploadChapterIllustration}
+              />
+              <button type="button" className="btn btn-ghost btn-sm" onClick={handleDismissIllustrationSuggestion}>
                 Agora não
               </button>
             </div>

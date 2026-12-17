@@ -144,7 +144,7 @@ export async function generateStoryIllustration(
     if (!apiKey) throw new ImageProviderNotConfiguredError('gemini');
     const rawModel =
       stored.activeImageModel || process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-3';
-    const model = rawModel.startsWith('imagen-') ? 'gemini-nano-banana-3' : rawModel;
+    const primaryModel = rawModel.startsWith('imagen-') ? 'gemini-nano-banana-3' : rawModel;
 
     const parts: Array<Record<string, unknown>> = [];
     if (story.visualStyleReferenceUrl?.startsWith('/uploads/')) {
@@ -166,42 +166,84 @@ export async function generateStoryIllustration(
     }
     parts.push({ text: fullPrompt });
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent`;
+    const candidateModels = [primaryModel, 'gemini-2.5-flash-image'].filter(
+      (m, i, arr) => arr.indexOf(m) === i
+    );
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseModalities: ['IMAGE', 'TEXT'],
+    let lastStatus = 500;
+    let lastErrText = '';
+    let imageData: { b64: string; mimeType?: string } | null = null;
+
+    for (const model of candidateModels) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent`;
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
         },
-      }),
-    });
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            responseModalities: ['IMAGE', 'TEXT'],
+          },
+        }),
+      });
 
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Erro na API de imagem Gemini (${res.status}): ${errText.slice(0, 350)}`);
+      if (!res.ok) {
+        lastStatus = res.status;
+        lastErrText = await res.text();
+        // Se for 404 ou 503, tenta o próximo modelo reserva; se for 429 de cota gratuita, também tenta o próximo antes de avisar
+        if ([404, 429, 500, 502, 503, 504].includes(res.status)) {
+          continue;
+        }
+        break;
+      }
+
+      const data = (await res.json()) as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }>;
+          };
+        }>;
+      };
+      const imagePart = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      const b64 = imagePart?.inlineData?.data;
+      if (b64) {
+        imageData = { b64, mimeType: imagePart?.inlineData?.mimeType };
+        break;
+      }
+      lastStatus = 502;
+      lastErrText = 'A API de imagem do Gemini não retornou dados de imagem.';
     }
 
-    const data = (await res.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }>;
-        };
-      }>;
-    };
-    const imagePart = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-    const b64 = imagePart?.inlineData?.data;
-    if (!b64) throw new Error('A API de imagem do Gemini não retornou dados de imagem.');
-    imageBuffer = Buffer.from(b64, 'base64');
-    if (imagePart?.inlineData?.mimeType?.includes('jpeg')) ext = 'jpg';
-    else if (imagePart?.inlineData?.mimeType?.includes('webp')) ext = 'webp';
+    if (!imageData) {
+      if (lastStatus === 429 || /quota|rate-limit|resource_exhausted/i.test(lastErrText)) {
+        throw new Error(
+          'A conta gratuita da API do Google Gemini só libera geração de texto (cota de imagem = 0). Você pode usar "Copiar prompt" para gerar grátis no app do Gemini e depois tocar em "Enviar imagem", ou ativar o faturamento no Google AI Studio.'
+        );
+      }
+      if (lastStatus === 503 || lastStatus === 502 || /high demand|unavailable/i.test(lastErrText)) {
+        throw new Error(
+          'O servidor de imagens do Google Gemini está sobrecarregado neste momento. Aguarde alguns segundos e tente novamente.'
+        );
+      }
+      if (lastStatus === 401 || lastStatus === 403) {
+        throw new Error(
+          'A chave da API do Google Gemini está inválida ou sem permissão para gerar imagens.'
+        );
+      }
+      throw new Error(
+        `Não foi possível gerar a imagem automaticamente (${lastStatus}). Você pode usar "Copiar prompt" e enviar a imagem manualmente.`
+      );
+    }
+
+    imageBuffer = Buffer.from(imageData.b64, 'base64');
+    if (imageData.mimeType?.includes('jpeg')) ext = 'jpg';
+    else if (imageData.mimeType?.includes('webp')) ext = 'webp';
   } else if (provider === 'openai') {
     const apiKey = stored.openaiApiKey?.trim() || process.env.OPENAI_API_KEY?.trim();
     if (!apiKey) throw new ImageProviderNotConfiguredError('openai');
