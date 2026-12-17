@@ -563,16 +563,16 @@ export const CreateStoryPage: React.FC<Props> = ({ onStoryCreated, onNotify }) =
                 </select>
               </div>
               <div className="field">
-                <label>Ponto de vista</label>
+                <label>POV do protagonista (ele)</label>
                 <select
                   className="select"
                   value={pov}
                   onChange={(e) => setPov(e.target.value as PointOfView)}
                 >
-                  <option value="terceira_pessoa_limitada">3ª pessoa limitada</option>
-                  <option value="primeira_pessoa">1ª pessoa</option>
-                  <option value="terceira_pessoa_onisciente">3ª pessoa onisciente</option>
-                  <option value="alternado">Alternado</option>
+                  <option value="terceira_pessoa_limitada">3ª pessoa limitada (Ela sempre em 1ª)</option>
+                  <option value="primeira_pessoa">1ª pessoa (Ela e Ele em 1ª)</option>
+                  <option value="terceira_pessoa_onisciente">3ª pessoa</option>
+                  <option value="alternado">Alternado (Ela 1ª / Ele 3ª)</option>
                 </select>
               </div>
             </div>

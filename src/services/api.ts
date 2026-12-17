@@ -160,7 +160,15 @@ export const api = {
   // Chapters & Versioning
   createChapterManual: (
     storyId: string,
-    payload: { title: string; content: string; timelineLabel?: string }
+    payload: {
+      title: string;
+      content: string;
+      timelineLabel?: string;
+      povRole?: 'protagonista_ela' | 'protagonista_ele' | 'extra';
+      povCharacterName?: string;
+      povPerson?: 'primeira_pessoa' | 'terceira_pessoa_limitada';
+      isExtraPov?: boolean;
+    }
   ) =>
     request<Chapter>(`/api/stories/${storyId}/chapters`, {
       method: 'POST',
@@ -174,6 +182,10 @@ export const api = {
       selectedChoiceText?: string;
       timeSkipInstruction?: string;
       timeSkipConfirmed?: boolean;
+      extraPovCharacterName?: string;
+      extraPovRoleDescription?: string;
+      extraPovPerson?: 'primeira_pessoa' | 'terceira_pessoa_limitada';
+      revisitPreviousScene?: boolean;
     }
   ) =>
     request<{ chapter: Chapter; tokensUsed: number; provider: string; model: string }>(

@@ -220,7 +220,7 @@ export const LiteraryProfilePage: React.FC<Props> = ({ onNotify }) => {
               </select>
             </div>
             <div className="field">
-              <label>Ponto de vista padrão</label>
+              <label>POV padrão do protagonista (ele) — ela narra sempre em 1ª pessoa</label>
               <select
                 className="select"
                 value={profile.defaultPov}
@@ -228,10 +228,10 @@ export const LiteraryProfilePage: React.FC<Props> = ({ onNotify }) => {
                   setProfile({ ...profile, defaultPov: e.target.value as PointOfView })
                 }
               >
-                <option value="terceira_pessoa_limitada">Terceira pessoa limitada</option>
-                <option value="primeira_pessoa">Primeira pessoa</option>
-                <option value="terceira_pessoa_onisciente">Terceira pessoa onisciente</option>
-                <option value="alternado">Alternado</option>
+                <option value="terceira_pessoa_limitada">3ª pessoa limitada (Ela 1ª · Ele 3ª)</option>
+                <option value="primeira_pessoa">1ª pessoa (Ela 1ª · Ele 1ª)</option>
+                <option value="terceira_pessoa_onisciente">3ª pessoa</option>
+                <option value="alternado">Alternado (Ela 1ª · Ele 3ª)</option>
               </select>
             </div>
           </div>

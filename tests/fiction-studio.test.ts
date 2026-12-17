@@ -7,6 +7,7 @@ import { FictionDatabase } from '../server/db/database.js';
 import {
   auditContentSafety,
   buildNarrativeSystemPrompt,
+  computeNextPovPlan,
   validateTimeSkip,
 } from '../server/services/narrative/engine.js';
 import { researchPublicFigure } from '../server/services/research/publicFigure.js';
@@ -600,5 +601,131 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
     expect(p1.fullPrompt).toContain('NÃO usar fotografia');
     expect(p1.fullPrompt).toContain('NÃO usar estilo 3D');
     expect(p1.fullPrompt).toContain('NÃO usar cartoon infantil');
+  });
+
+  it('Teste 13 — Alternância obrigatória de POV: Ela sempre em 1ª pessoa, Ele em 1ª ou 3ª, capítulos extras não quebram a sequência e reescrita preserva POV', () => {
+    const story = db.createStory(user.id, {
+      title: 'Dois Olhares Sobre a Mesma Chuva',
+      modality: 'original',
+      premise: 'Arya e Daniel enfrentam uma queda dramática e segredos de família.',
+      pov: 'terceira_pessoa_limitada',
+    });
+
+    db.createCharacter(user.id, story.id, {
+      name: 'Arya',
+      role: 'protagonista',
+      origin: 'original',
+    });
+    db.createCharacter(user.id, story.id, {
+      name: 'Daniel',
+      role: 'par_romantico',
+      origin: 'original',
+    });
+    db.createCharacter(user.id, story.id, {
+      name: 'Lucas',
+      role: 'amigo',
+      origin: 'original',
+    });
+
+    // 1. Cap 1: obrigatoriamente Protagonista (Ela) em 1ª pessoa (mesmo com story.pov = terceira_pessoa_limitada!)
+    let detail = db.getStoryDetail(user.id, story.id)!;
+    const plan1 = computeNextPovPlan(detail, detail.chapters, detail.characters);
+    expect(plan1.nextRequiredRole).toBe('protagonista_ela');
+    expect(plan1.effectiveRole).toBe('protagonista_ela');
+    expect(plan1.effectivePerson).toBe('primeira_pessoa');
+    expect(plan1.characterName).toBe('Arya');
+
+    const ch1 = db.createChapter(user.id, story.id, {
+      title: 'A Queda na Escadaria',
+      content: 'Eu senti o degrau molhado escapar sob meus pés antes mesmo de conseguir gritar.',
+      povRole: plan1.effectiveRole,
+      povCharacterName: plan1.characterName,
+      povPerson: plan1.effectivePerson,
+    });
+
+    // 2. Cap 2: obrigatoriamente Protagonista (Ele) em 3ª pessoa limitada (respeitando story.pov)
+    detail = db.getStoryDetail(user.id, story.id)!;
+    const plan2 = computeNextPovPlan(detail, detail.chapters, detail.characters);
+    expect(plan2.nextRequiredRole).toBe('protagonista_ele');
+    expect(plan2.effectiveRole).toBe('protagonista_ele');
+    expect(plan2.effectivePerson).toBe('terceira_pessoa_limitada');
+    expect(plan2.characterName).toBe('Daniel');
+
+    // Trocar configuração de POV para 1ª pessoa altera o POV dele para 1ª pessoa (mantendo Ela em 1ª)
+    db.updateStory(user.id, story.id, { pov: 'primeira_pessoa' });
+    detail = db.getStoryDetail(user.id, story.id)!;
+    const plan2FirstPerson = computeNextPovPlan(detail, detail.chapters, detail.characters);
+    expect(plan2FirstPerson.effectiveRole).toBe('protagonista_ele');
+    expect(plan2FirstPerson.effectivePerson).toBe('primeira_pessoa');
+
+    // Volta para 3ª pessoa limitada e salva Cap 2 revisitando o mesmo acontecimento pelo olhar dele
+    db.updateStory(user.id, story.id, { pov: 'terceira_pessoa_limitada' });
+    db.createChapter(user.id, story.id, {
+      title: 'O Segundo Antes do Silêncio',
+      content: 'Daniel viu o corpo de Arya perder o equilíbrio e correu sem medir os degraus.',
+      povRole: 'protagonista_ele',
+      povCharacterName: 'Daniel',
+      povPerson: 'terceira_pessoa_limitada',
+      revisitsPreviousScene: true,
+    });
+
+    // 3. Próximo obrigatório agora é Ela — mas inserimos um Capítulo Extra do amigo Lucas!
+    detail = db.getStoryDetail(user.id, story.id)!;
+    const extraPlan = computeNextPovPlan(detail, detail.chapters, detail.characters, {
+      extraPovCharacterName: 'Lucas',
+      extraPovPerson: 'terceira_pessoa_limitada',
+    });
+    expect(extraPlan.isExtraChapter).toBe(true);
+    expect(extraPlan.effectiveRole).toBe('extra');
+    expect(extraPlan.nextRequiredRole).toBe('protagonista_ela');
+
+    db.createChapter(user.id, story.id, {
+      title: 'O Que Lucas Ouviu no Corredor',
+      content: 'Lucas parou atrás da porta ao perceber que o acidente não fora por acaso.',
+      povRole: 'extra',
+      povCharacterName: 'Lucas',
+      povPerson: 'terceira_pessoa_limitada',
+      isExtraPov: true,
+    });
+
+    // 4. Após o capítulo extra, o próximo capítulo obrigatório CONTINUA sendo Ela (nunca substituído!)
+    detail = db.getStoryDetail(user.id, story.id)!;
+    const planAfterExtra = computeNextPovPlan(detail, detail.chapters, detail.characters);
+    expect(planAfterExtra.nextRequiredRole).toBe('protagonista_ela');
+    expect(planAfterExtra.effectiveRole).toBe('protagonista_ela');
+    expect(planAfterExtra.effectivePerson).toBe('primeira_pessoa');
+    expect(planAfterExtra.characterName).toBe('Arya');
+
+    // 5. Verifica prompt do motor narrativo com regras de POV e cenas espelhadas
+    const prompt = buildNarrativeSystemPrompt({
+      literaryProfile: db.getLiteraryProfile(user.id),
+      contentLimits: db.getContentLimits(user.id),
+      story: detail,
+      characters: detail.characters,
+      memories: detail.memories,
+      timeline: detail.timeline,
+      projects: detail.projects,
+      subplots: detail.subplots,
+      povPlan: planAfterExtra,
+    });
+    expect(prompt).toContain('ALTERNÂNCIA DE PONTOS DE VISTA');
+    expect(prompt).toContain('PRIMEIRA PESSOA ("eu")');
+    expect(prompt).toContain('MESMO ACONTECIMENTO EM OUTRO OLHAR');
+
+    // 6. Reescrever o Cap 1 preserva seu povRole, povPerson e povCharacterName
+    const rewritten = db.addChapterVersion(user.id, story.id, ch1.id, {
+      title: 'A Queda na Escadaria (Revisado)',
+      content: 'Eu segurei o corrimão tarde demais quando o degrau molhado cedeu sob meus pés.',
+      rewriteInstruction: 'Deixar a tensão inicial mais lenta.',
+    });
+    expect(rewritten.activeVersion.povRole).toBe('protagonista_ela');
+    expect(rewritten.activeVersion.povPerson).toBe('primeira_pessoa');
+    expect(rewritten.activeVersion.povCharacterName).toBe('Arya');
+
+    // 7. Exportação limpa inclui subtítulo de POV sem vazar sugestões de IA
+    const clean = buildCleanBookChapters(db.listChapters(user.id, story.id, true));
+    expect(clean[0].povSubtitle).toBe('Arya');
+    expect(clean[1].povSubtitle).toBe('Daniel');
+    expect(clean[2].povSubtitle).toBe('Capítulo Extra · Lucas');
   });
 });

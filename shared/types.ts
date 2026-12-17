@@ -144,6 +144,30 @@ export interface IllustrationSuggestion {
   illustrationId?: string;
 }
 
+export type ChapterPovRole = 'protagonista_ela' | 'protagonista_ele' | 'extra';
+export type ChapterPovPerson = 'primeira_pessoa' | 'terceira_pessoa_limitada';
+
+export interface ExtraPovSuggestion {
+  id: string;
+  characterName: string;
+  roleDescription: string;
+  reason: string;
+  suggestedScene: string;
+  status: 'pending' | 'accepted' | 'dismissed';
+}
+
+export interface NextPovPlan {
+  nextRequiredRole: 'protagonista_ela' | 'protagonista_ele';
+  effectiveRole: ChapterPovRole;
+  effectivePerson: ChapterPovPerson;
+  characterName: string;
+  femaleProtagonistName: string;
+  maleProtagonistName: string;
+  lastRequiredRole: 'protagonista_ela' | 'protagonista_ele' | null;
+  lastChapterPovLabel: string | null;
+  isExtraChapter: boolean;
+}
+
 export interface ChapterVersion {
   id: string;
   chapterId: string;
@@ -159,6 +183,12 @@ export interface ChapterVersion {
   choicePrompt?: InteractiveChoicePrompt | null;
   illustrationSuggestion?: IllustrationSuggestion | null;
   timelineLabel?: string;
+  povRole?: ChapterPovRole;
+  povCharacterName?: string;
+  povPerson?: ChapterPovPerson;
+  isExtraPov?: boolean;
+  revisitsPreviousScene?: boolean;
+  extraPovSuggestion?: ExtraPovSuggestion | null;
   createdAt: string;
   updatedAt: string;
 }

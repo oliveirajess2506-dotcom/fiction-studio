@@ -387,6 +387,10 @@ export function createApiRouter(db: FictionDatabase): express.Router {
         content: z.string().min(1),
         status: z.enum(['rascunho', 'em_revisao', 'aprovado']).optional(),
         timelineLabel: z.string().optional(),
+        povRole: z.enum(['protagonista_ela', 'protagonista_ele', 'extra']).optional(),
+        povCharacterName: z.string().optional(),
+        povPerson: z.enum(['primeira_pessoa', 'terceira_pessoa_limitada']).optional(),
+        isExtraPov: z.boolean().optional(),
       });
       const body = schema.parse(req.body);
       const chapter = db.createChapter(req.user!.id, String(req.params.id), body);
@@ -404,6 +408,10 @@ export function createApiRouter(db: FictionDatabase): express.Router {
         selectedChoiceText: z.string().optional(),
         timeSkipInstruction: z.string().optional(),
         timeSkipConfirmed: z.boolean().optional(),
+        extraPovCharacterName: z.string().optional(),
+        extraPovRoleDescription: z.string().optional(),
+        extraPovPerson: z.enum(['primeira_pessoa', 'terceira_pessoa_limitada']).optional(),
+        revisitPreviousScene: z.boolean().optional(),
       });
       const body = schema.parse(req.body || {});
       const result = await generateNextChapter(db, req.user!.id, String(req.params.id), body);

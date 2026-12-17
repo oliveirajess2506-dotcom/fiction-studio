@@ -1,15 +1,19 @@
 import crypto from 'node:crypto';
 import type {
   Chapter,
+  ChapterPovPerson,
+  ChapterPovRole,
   Character,
   ContentLimits,
   DirectionKind,
+  ExtraPovSuggestion,
   IllustrationSuggestion,
   InteractiveChoicePrompt,
   LifeDimension,
   LiteraryProfile,
   MemoryCategory,
   MemoryLayer,
+  NextPovPlan,
   Story,
   StoryDetail,
   StoryMemoryEntry,
@@ -19,8 +23,16 @@ import type {
   TimelineEvent,
   TimeSkipValidationResult,
 } from '../../../shared/types.js';
+import {
+  computeNextPovPlan,
+  formatPovPersonLabel,
+  inferChapterPovRole,
+  resolveEffectivePovPerson,
+} from '../../../shared/pov.js';
 import type { FictionDatabase } from '../../db/database.js';
 import { invokeAIProvider } from '../ai/providers.js';
+
+export { computeNextPovPlan };
 
 const SEXUAL_ABUSE_GUARD_PATTERNS: RegExp[] = [
   /\bestupr[oa]\b/i,
@@ -81,9 +93,46 @@ export function buildNarrativeSystemPrompt(params: {
   timeline: TimelineEvent[];
   projects: StoryProjectStage[];
   subplots: Subplot[];
+  povPlan?: NextPovPlan;
+  chapterPovHistory?: string;
 }): string {
-  const { literaryProfile, contentLimits, story, characters, memories, timeline, projects, subplots } =
-    params;
+  const {
+    literaryProfile,
+    contentLimits,
+    story,
+    characters,
+    memories,
+    timeline,
+    projects,
+    subplots,
+    povPlan,
+    chapterPovHistory,
+  } = params;
+
+  const malePovDescription =
+    story.pov === 'primeira_pessoa'
+      ? 'PRIMEIRA PESSOA ("eu", na voz íntima dele)'
+      : 'TERCEIRA PESSOA LIMITADA ("ele", colada estritamente à mente e percepções dele)';
+
+  const currentPovBlock = povPlan
+    ? povPlan.effectiveRole === 'protagonista_ela'
+      ? `- CAPÍTULO ATUAL (OBRIGATÓRIO): PROTAGONISTA (ELA) — ${povPlan.characterName}
+- PESSOA GRAMATICAL OBRIGATÓRIA: PRIMEIRA PESSOA ("eu"). NUNCA narre o capítulo dela em terceira pessoa. Mergulhe nos pensamentos, sensações físicas, medos, percepções e reações íntimas dela.`
+      : povPlan.effectiveRole === 'protagonista_ele'
+        ? `- CAPÍTULO ATUAL (OBRIGATÓRIO): PROTAGONISTA (ELE) — ${povPlan.characterName}
+- PESSOA GRAMATICAL OBRIGATÓRIA: ${malePovDescription} (conforme a configuração de POV escolhida pela usuária). Mostre estritamente a perspectiva, emoções, interpretações e reações dele.`
+        : `- CAPÍTULO ATUAL (EXTRA / COMPLEMENTAR): ${povPlan.characterName}
+- PESSOA GRAMATICAL: ${
+            povPlan.effectivePerson === 'primeira_pessoa'
+              ? 'PRIMEIRA PESSOA ("eu")'
+              : 'TERCEIRA PESSOA LIMITADA'
+          } exclusivamente pela perspectiva de ${povPlan.characterName}.
+- IMPORTANTE: Este capítulo extra é complementar e NÃO substitui a alternância obrigatória entre ${povPlan.femaleProtagonistName} e ${povPlan.maleProtagonistName} (o próximo capítulo obrigatório continuará sendo ${
+            povPlan.nextRequiredRole === 'protagonista_ela'
+              ? `${povPlan.femaleProtagonistName} em 1ª pessoa`
+              : `${povPlan.maleProtagonistName}`
+          }).`
+    : `- Protagonista (ela): SEMPRE em 1ª pessoa ("eu").\n- Protagonista (ele): ${malePovDescription}.`;
 
   const canonMemories = memories.filter((m) => m.layer === 'canone');
   const auMemories = memories.filter((m) => m.layer === 'alteracao_fanfic');
@@ -208,7 +257,7 @@ ${
 === 3. IDENTIDADE ISOLADA DESTA HISTÓRIA (ID: ${story.id}) ===
 - Título: ${story.title}
 - Gênero: ${story.genre}${story.romanceSubgenre ? ` (${story.romanceSubgenre})` : ''} | Classificação: ${story.rating}
-- Ponto de vista: ${story.pov}
+- Configuração de POV do protagonista (ele): ${malePovDescription} | Protagonista (ela): SEMPRE 1ª pessoa
 - Ritmo atual: ${describePacing(story.pacing)}
 - Premissa: ${story.premise}
 - Data atual na narrativa: ${story.currentStoryDate} | Linha do relacionamento: ${story.relationshipTimeline}
@@ -239,7 +288,16 @@ ${timelineBlock}
 
 Projetos / compromissos / obras com etapas:
 ${projectsBlock}
-REGRA DE CRONOLOGIA: Nunca realize saltos temporais que contradigam etapas de projetos, prazos ou idades. Se uma obra ou projeto ainda tem etapas pendentes, respeite rigorosamente o que já foi concluído e o que falta concluir.`;
+REGRA DE CRONOLOGIA: Nunca realize saltos temporais que contradigam etapas de projetos, prazos ou idades. Se uma obra ou projeto ainda tem etapas pendentes, respeite rigorosamente o que já foi concluído e o que falta concluir.
+
+=== 8. SISTEMA OBRIGATÓRIO DE ALTERNÂNCIA DE PONTOS DE VISTA (POV) ===
+Esta história segue obrigatoriamente a alternância contínua entre os dois protagonistas (Capítulo dela → Capítulo dele → Capítulo dela → Capítulo dele), permitindo capítulos extras complementares de outros personagens sem jamais substituir os obrigatórios.
+${currentPovBlock}
+${chapterPovHistory ? `HISTÓRICO RECENTE DE POVs:\n${chapterPovHistory}` : ''}
+REGRAS DE PERSPECTIVA E CENAS ESPELHADAS:
+- Mantenha foco psicológico rigoroso APENAS no personagem que narra este capítulo (não invada a mente de outros personagens).
+- MESMO ACONTECIMENTO EM OUTRO OLHAR: Você tem liberdade narrativa para revisitar um acontecimento marcante do capítulo anterior pela perspectiva deste personagem (ex.: uma queda, discussão, descoberta, reencontro ou momento de vulnerabilidade), revelando o que este personagem viu, temeu, sentiu e interpretou de forma inédita — NUNCA faça uma cópia repetitiva nem repita cenas apenas para preencher capítulo; só revisite quando enriquecer emocionalmente a história (ou quando solicitado pela usuária), mantendo coerência absoluta de horários, falas e fatos.
+- CAPÍTULOS EXTRAS: Quando um acontecimento relevante justificar ver os bastidores ou o olhar de um amigo, familiar, antagonista ou personagem secundário, você pode sugerir um capítulo extra no campo opcional "extraPovSuggestion" (use null na maioria dos capítulos; sugira apenas quando enriquecer de verdade a trama).`;
 }
 
 export function validateTimeSkip(params: {
@@ -328,6 +386,8 @@ export function validateTimeSkip(params: {
 interface GeneratedChapterPayload {
   title: string;
   content: string;
+  povCharacterName?: string;
+  revisitsPreviousScene?: boolean;
   timelineLabel?: string;
   elapsedSincePrevious?: string;
   relationshipTimelineUpdate?: string;
@@ -340,6 +400,12 @@ interface GeneratedChapterPayload {
     title: string;
     sceneSummary: string;
     characterNames: string[];
+  } | null;
+  extraPovSuggestion?: {
+    characterName: string;
+    roleDescription: string;
+    reason: string;
+    suggestedScene: string;
   } | null;
   memoryUpdates?: Array<{
     layer: MemoryLayer;
@@ -366,6 +432,32 @@ interface GeneratedChapterPayload {
     status: 'ativa' | 'em_espera' | 'concluida';
     summary: string;
   }>;
+}
+
+function buildChapterPovHistory(chapters: Chapter[]): string {
+  if (chapters.length === 0) return '- Nenhum capítulo escrito ainda (Capítulo 1 inicia obrigatoriamente pela Protagonista — ela — em 1ª pessoa).';
+  const ordered = [...chapters].sort((a, b) => a.chapterNumber - b.chapterNumber);
+  return ordered
+    .slice(-8)
+    .map((ch, idx) => {
+      const globalIdx = ordered.length - Math.min(ordered.length, 8) + idx;
+      const role = inferChapterPovRole(ch, globalIdx);
+      const roleLabel =
+        role === 'protagonista_ela'
+          ? 'Obrigatório: Protagonista (Ela)'
+          : role === 'protagonista_ele'
+            ? 'Obrigatório: Protagonista (Ele)'
+            : 'Capítulo Extra';
+      const personLabel = ch.activeVersion.povPerson
+        ? formatPovPersonLabel(ch.activeVersion.povPerson)
+        : role === 'protagonista_ela'
+          ? '1ª pessoa'
+          : 'POV configurado';
+      const charLabel = ch.activeVersion.povCharacterName ? ` — ${ch.activeVersion.povCharacterName}` : '';
+      const revisitTag = ch.activeVersion.revisitsPreviousScene ? ' [mesmo acontecimento em outro olhar]' : '';
+      return `- Cap. ${ch.chapterNumber} (${roleLabel}${charLabel} · ${personLabel}${revisitTag}): "${ch.activeVersion.title}"`;
+    })
+    .join('\n');
 }
 
 function parseJsonResponse<T>(raw: string): T {
@@ -413,6 +505,10 @@ export async function generateNextChapter(
     selectedChoiceText?: string;
     timeSkipInstruction?: string;
     timeSkipConfirmed?: boolean;
+    extraPovCharacterName?: string;
+    extraPovRoleDescription?: string;
+    extraPovPerson?: ChapterPovPerson;
+    revisitPreviousScene?: boolean;
     providerOverride?: Story['modality'] extends never ? never : undefined;
   }
 ): Promise<{
@@ -438,6 +534,13 @@ export async function generateNextChapter(
   const nextChapterNumber = detail.chapters.length + 1;
   const recentChapters = detail.chapters.slice(-2);
 
+  // Calcula deterministicamente o POV obrigatório (ou capítulo extra complementar sem quebrar a sequência)
+  const povPlan = computeNextPovPlan(detail, detail.chapters, detail.characters, {
+    extraPovCharacterName: input.extraPovCharacterName,
+    extraPovPerson: input.extraPovPerson,
+  });
+  const chapterPovHistory = buildChapterPovHistory(detail.chapters);
+
   const systemPrompt = buildNarrativeSystemPrompt({
     literaryProfile,
     contentLimits,
@@ -447,6 +550,8 @@ export async function generateNextChapter(
     timeline: detail.timeline,
     projects: detail.projects,
     subplots: detail.subplots,
+    povPlan,
+    chapterPovHistory,
   });
 
   const directionGuidance = input.userDirection
@@ -456,6 +561,33 @@ export async function generateNextChapter(
         ? `TIPO DE COMANDO: ACONTECIMENTO SOLICITADO — Construa organicamente, com preparação e desenvolvimento emocional, o seguinte acontecimento: "${input.userDirection}"`
         : `TIPO DE COMANDO: DIREÇÃO NARRATIVA — Incorpore esta orientação preservando integralmente a personalidade dos personagens (sem exageros nem rupturas artificiais): "${input.userDirection}"`
     : 'TIPO DE COMANDO: CONTINUAÇÃO LIVRE — Conduza o próximo capítulo naturalmente mantendo a tensão emocional, o mundo vivo e a coerência com tudo que já aconteceu.';
+
+  const povDirective =
+    povPlan.effectiveRole === 'protagonista_ela'
+      ? `POV OBRIGATÓRIO DESTE CAPÍTULO: PROTAGONISTA (ELA) — ${povPlan.characterName}.
+- NARRAÇÃO EM PRIMEIRA PESSOA ("eu") OBRIGATÓRIA! Mostre os pensamentos, sensações, percepções, emoções e reações íntimas dela.`
+      : povPlan.effectiveRole === 'protagonista_ele'
+        ? `POV OBRIGATÓRIO DESTE CAPÍTULO: PROTAGONISTA (ELE) — ${povPlan.characterName}.
+- NARRAÇÃO EM ${
+            povPlan.effectivePerson === 'primeira_pessoa'
+              ? 'PRIMEIRA PESSOA ("eu", pela voz íntima dele)'
+              : 'TERCEIRA PESSOA LIMITADA ("ele", estritamente colada à mente e percepções dele)'
+          } conforme a configuração de POV da história.`
+        : `CAPÍTULO EXTRA (COMPLEMENTAR — NÃO SUBSTITUI OS OBRIGATÓRIOS): POV de ${povPlan.characterName}${
+            input.extraPovRoleDescription ? ` (${input.extraPovRoleDescription})` : ''
+          }.
+- NARRAÇÃO EM ${
+            povPlan.effectivePerson === 'primeira_pessoa'
+              ? 'PRIMEIRA PESSOA ("eu")'
+              : 'TERCEIRA PESSOA LIMITADA'
+          } exclusivamente pela perspectiva de ${povPlan.characterName}.`;
+
+  const mirroredSceneGuidance =
+    recentChapters.length > 0
+      ? input.revisitPreviousScene
+        ? `SOLICITAÇÃO DE CENA ESPELHADA: A usuária pediu explicitamente para REVISITAR o acontecimento marcante do capítulo anterior pelo olhar de ${povPlan.characterName}. NÃO copie o texto anterior — revele o que ${povPlan.characterName} viu, sentiu, pensou, temeu e interpretou naquele momento com detalhes inéditos e coerência temporal absoluta, e marque "revisitsPreviousScene": true.`
+        : `LIBERDADE PARA REVISITAR ACONTECIMENTO: Se o capítulo anterior teve um acontecimento emocionalmente marcante (queda, discussão, reencontro, descoberta, momento de vulnerabilidade) que fique muito mais rico visto agora pelo olhar de ${povPlan.characterName}, você pode mostrar a mesma cena (ou parte dela) sob esta nova perspectiva revelando emoções e detalhes inéditos (marque "revisitsPreviousScene": true). Se não houver motivo forte, avance a narrativa normalmente (marque "revisitsPreviousScene": false). Nunca repita cenas apenas para preencher espaço.`
+      : '';
 
   const userBriefingMemories = detail.memories
     .filter((m) => m.category === 'decisao_usuaria' || m.title.includes('Pedido Original'))
@@ -476,6 +608,10 @@ export async function generateNextChapter(
 
   const userPrompt = `Escreva o CAPÍTULO ${nextChapterNumber} de "${detail.title}".
 
+=== PONTO DE VISTA DESTE CAPÍTULO (REGRA OBRIGATÓRIA) ===
+${povDirective}
+${mirroredSceneGuidance}
+
 === FIDELIDADE OBRIGATÓRIA AO PEDIDO DA USUÁRIA ===
 NUNCA invente uma história diferente, NUNCA troque os nomes dos personagens e NUNCA mude o universo pedido pela usuária.
 - Universo: ${detail.universeName || 'Conforme descrito na premissa'}${detail.universeEra ? ` (${detail.universeEra})` : ''}
@@ -487,9 +623,12 @@ ${userBriefingMemories ? `- Detalhes exatos pedidos pela usuária:\n${userBriefi
 ${
   recentChapters.length > 0
     ? `ÚLTIMO(S) CAPÍTULO(S) ATIVO(S) PARA CONTINUIDADE IMEDIATA:\n${recentChapters
-        .map((c) => `--- Capítulo ${c.chapterNumber}: ${c.activeVersion.title} ---\n${c.activeVersion.content.slice(-2400)}`)
+        .map(
+          (c) =>
+            `--- Capítulo ${c.chapterNumber} [POV: ${c.activeVersion.povCharacterName || c.activeVersion.povRole || 'protagonista'}]: ${c.activeVersion.title} ---\n${c.activeVersion.content.slice(-2400)}`
+        )
         .join('\n\n')}`
-    : 'Este é o primeiro capítulo da história. Estabeleça atmosfera, voz narrativa, mundo vivo e a dinâmica inicial sem pressa, seguindo 100% a premissa e os personagens acima.'
+    : 'Este é o primeiro capítulo da história. Estabeleça atmosfera, voz narrativa em 1ª pessoa da protagonista (ela), mundo vivo e a dinâmica inicial sem pressa, seguindo 100% a premissa e os personagens acima.'
 }
 
 ${input.selectedChoiceText ? `ESCOLHA DA USUÁRIA NO FINAL DO CAPÍTULO ANTERIOR: "${input.selectedChoiceText}"` : ''}
@@ -503,22 +642,21 @@ ${
 REQUISITOS DE SAÍDA (RETORNE APENAS UM JSON VÁLIDO):
 {
   "title": "Título literário do capítulo (sem repetir 'Capítulo X')",
+  "povCharacterName": "Nome exato do personagem que narra este capítulo (ex.: ${povPlan.characterName})",
+  "revisitsPreviousScene": false,
   "content": "Texto literário completo e longo do capítulo, em português do Brasil, separado por parágrafos com \\n\\n. Sem comentários de IA, sem perguntas no meio do texto, sem alternativas no texto.",
   "timelineLabel": "Data ou marco temporal atual ao final deste capítulo",
-  "elapsedSincePrevious": "Tempo decorrido desde o capítulo anterior (ex: 'mesmo dia, à noite', '3 dias depois')",
+  "elapsedSincePrevious": "Tempo decorrido desde o capítulo anterior (ex: 'mesmo dia, à noite', 'mesmo momento em outra perspectiva', '3 dias depois')",
   "relationshipTimelineUpdate": "Estado atualizado do relacionamento principal",
-  "choicePrompt": ${
-    nextChapterNumber % 1 === 0
-      ? `{
+  "choicePrompt": {
     "question": "Pergunta pontual apenas se houver um momento natural de decisão (ou null se o capítulo fluir melhor sem interrupção)",
     "options": [
-      { "key": "A", "label": "Opção A coerente com a personagem", "tone": "suave" },
+      { "key": "A", "label": "Opção A coerente com o personagem", "tone": "suave" },
       { "key": "B", "label": "Opção B coerente", "tone": "reservado" },
       { "key": "C", "label": "Opção C coerente", "tone": "ousado" }
     ]
-  }`
-      : 'null'
   },
+  "extraPovSuggestion": null,
   "illustrationSuggestion": ${
     detail.illustrationsEnabled
       ? `{
@@ -531,7 +669,7 @@ REQUISITOS DE SAÍDA (RETORNE APENAS UM JSON VÁLIDO):
   },
   "memoryUpdates": [
     {
-      "layer": "${detail.modality === 'existing_universe' ? 'criacao_original' : 'criacao_original'}",
+      "layer": "criacao_original",
       "category": "acontecimento | segredo | revelacao | conflito | relacionamento | decisao_usuaria | estado_atual",
       "title": "Resumo curto do fato estabelecido",
       "content": "Detalhe factual para a memória contínua desta história",
@@ -557,13 +695,14 @@ REQUISITOS DE SAÍDA (RETORNE APENAS UM JSON VÁLIDO):
       "summary": "Situação atual desta dimensão da vida"
     }
   ]
-}`;
+}
+Obs. sobre "extraPovSuggestion": retorne null na maioria dos capítulos; somente se houver um gancho muito forte para um capítulo extra de amigo/familiar/antagonista/secundário, retorne { "characterName": "Nome", "roleDescription": "Amigo / Antagonista / Familiar", "reason": "Por que esse olhar enriqueceria a trama agora", "suggestedScene": "Cena sugerida" }.`;
 
   const job = db.createGenerationJob(
     userId,
     storyId,
     `generate_chapter_${nextChapterNumber}`,
-    input.userDirection || input.selectedChoiceText || `Capítulo ${nextChapterNumber}`
+    input.userDirection || input.selectedChoiceText || `Capítulo ${nextChapterNumber} (${povPlan.characterName})`
   );
 
   try {
@@ -623,6 +762,25 @@ REQUISITOS DE SAÍDA (RETORNE APENAS UM JSON VÁLIDO):
           }
         : null;
 
+    const extraPovSuggestion: ExtraPovSuggestion | null =
+      parsed.extraPovSuggestion &&
+      parsed.extraPovSuggestion.characterName &&
+      parsed.extraPovSuggestion.reason
+        ? {
+            id: crypto.randomUUID(),
+            characterName: parsed.extraPovSuggestion.characterName.trim(),
+            roleDescription: parsed.extraPovSuggestion.roleDescription?.trim() || 'Personagem secundário',
+            reason: parsed.extraPovSuggestion.reason.trim(),
+            suggestedScene: parsed.extraPovSuggestion.suggestedScene?.trim() || '',
+            status: 'pending',
+          }
+        : null;
+
+    const resolvedPovName =
+      povPlan.isExtraChapter
+        ? povPlan.characterName
+        : parsed.povCharacterName?.trim() || povPlan.characterName;
+
     const chapter = db.createChapter(userId, storyId, {
       title: parsed.title || `Capítulo ${nextChapterNumber}`,
       content: parsed.content.trim(),
@@ -631,6 +789,12 @@ REQUISITOS DE SAÍDA (RETORNE APENAS UM JSON VÁLIDO):
       choicePrompt,
       illustrationSuggestion,
       timelineLabel: parsed.timelineLabel || detail.currentStoryDate,
+      povRole: povPlan.effectiveRole,
+      povCharacterName: resolvedPovName,
+      povPerson: povPlan.effectivePerson,
+      isExtraPov: povPlan.isExtraChapter,
+      revisitsPreviousScene: Boolean(input.revisitPreviousScene || parsed.revisitsPreviousScene),
+      extraPovSuggestion,
     });
 
     const memoryAddedCount = applyStructuredMemoryUpdates(
@@ -678,7 +842,8 @@ export async function rewriteExistingChapter(
 }> {
   const detail = db.getStoryDetail(userId, storyId);
   if (!detail) throw new Error('História não encontrada.');
-  const targetChapter = detail.chapters.find((c) => c.id === chapterId);
+  const targetIdx = detail.chapters.findIndex((c) => c.id === chapterId);
+  const targetChapter = detail.chapters[targetIdx];
   if (!targetChapter) throw new Error('Capítulo não encontrado.');
 
   const literaryProfile = db.getLiteraryProfile(userId);
@@ -687,6 +852,21 @@ export async function rewriteExistingChapter(
   if (!safetyInput.safe) {
     throw new Error(safetyInput.violations.join(' '));
   }
+
+  // Preserva integralmente o POV deste capítulo durante a reescrita
+  const targetPovRole: ChapterPovRole = inferChapterPovRole(targetChapter, targetIdx);
+  const targetPovPerson: ChapterPovPerson =
+    targetPovRole === 'protagonista_ela'
+      ? 'primeira_pessoa'
+      : targetChapter.activeVersion.povPerson ||
+        resolveEffectivePovPerson(targetPovRole, detail.pov);
+  const targetPovCharacterName =
+    targetChapter.activeVersion.povCharacterName ||
+    (targetPovRole === 'protagonista_ela'
+      ? 'Protagonista (Ela)'
+      : targetPovRole === 'protagonista_ele'
+        ? 'Protagonista (Ele)'
+        : 'Personagem Extra');
 
   // Excluir fatos exclusivos da versão que será reescrita ao montar o contexto
   const cleanMemories = detail.memories.filter(
@@ -705,6 +885,7 @@ export async function rewriteExistingChapter(
     timeline: cleanTimeline,
     projects: detail.projects,
     subplots: detail.subplots,
+    chapterPovHistory: buildChapterPovHistory(detail.chapters),
   });
 
   const previousChapter = detail.chapters.find(
@@ -712,6 +893,11 @@ export async function rewriteExistingChapter(
   );
 
   const userPrompt = `REESCREVA o Capítulo ${targetChapter.chapterNumber} ("${targetChapter.activeVersion.title}") de "${detail.title}".
+
+PONTO DE VISTA OBRIGATÓRIO A PRESERVAR:
+- Personagem narrador: ${targetPovCharacterName} (${targetPovRole})
+- Pessoa gramatical: ${targetPovPerson === 'primeira_pessoa' ? 'PRIMEIRA PESSOA ("eu")' : 'TERCEIRA PESSOA LIMITADA'}
+${targetPovRole === 'protagonista_ela' ? '- REGRA INQUEBRÁVEL: O capítulo da protagonista (ela) DEVE permanecer em 1ª pessoa.' : ''}
 
 INSTRUÇÃO DA USUÁRIA (${input.directionKind || 'correcao'}):
 "${input.instruction}"
@@ -731,6 +917,8 @@ IMPORTANTE:
 - Retorne APENAS JSON válido no mesmo formato estruturado:
 {
   "title": "Título atualizado do capítulo",
+  "povCharacterName": "${targetPovCharacterName}",
+  "revisitsPreviousScene": ${Boolean(targetChapter.activeVersion.revisitsPreviousScene)},
   "content": "Texto literário completo da nova versão do capítulo",
   "timelineLabel": "Data/marco atualizado",
   "choicePrompt": null,
@@ -781,6 +969,14 @@ IMPORTANTE:
         : targetChapter.activeVersion.choicePrompt,
       illustrationSuggestion: targetChapter.activeVersion.illustrationSuggestion,
       timelineLabel: parsed.timelineLabel || targetChapter.activeVersion.timelineLabel,
+      povRole: targetPovRole,
+      povCharacterName: parsed.povCharacterName?.trim() || targetPovCharacterName,
+      povPerson: targetPovPerson,
+      isExtraPov: targetPovRole === 'extra',
+      revisitsPreviousScene:
+        parsed.revisitsPreviousScene !== undefined
+          ? Boolean(parsed.revisitsPreviousScene)
+          : Boolean(targetChapter.activeVersion.revisitsPreviousScene),
     });
 
     applyStructuredMemoryUpdates(

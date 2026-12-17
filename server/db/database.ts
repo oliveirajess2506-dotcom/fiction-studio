@@ -6,12 +6,15 @@ import type {
   AIProviderType,
   AIUsageSummary,
   Chapter,
+  ChapterPovPerson,
+  ChapterPovRole,
   ChapterReviewStatus,
   ChapterVersion,
   Character,
   CharacterVisualProfile,
   ContentLimits,
   DirectionKind,
+  ExtraPovSuggestion,
   GenerationJob,
   Illustration,
   IllustrationSuggestion,
@@ -237,6 +240,12 @@ export class FictionDatabase {
         choice_prompt TEXT,
         illustration_suggestion TEXT,
         timeline_label TEXT,
+        pov_role TEXT,
+        pov_character_name TEXT,
+        pov_person TEXT,
+        is_extra_pov INTEGER NOT NULL DEFAULT 0,
+        revisits_previous_scene INTEGER NOT NULL DEFAULT 0,
+        extra_pov_suggestion TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(chapter_id, version_number)
@@ -354,6 +363,23 @@ export class FictionDatabase {
       CREATE INDEX IF NOT EXISTS idx_subplots_story ON subplots(story_id);
       CREATE INDEX IF NOT EXISTS idx_illustrations_story ON illustrations(story_id);
     `);
+
+    // Migrações seguras para bancos SQLite já existentes (sistema obrigatório de POV)
+    const povMigrations = [
+      'ALTER TABLE chapter_versions ADD COLUMN pov_role TEXT',
+      'ALTER TABLE chapter_versions ADD COLUMN pov_character_name TEXT',
+      'ALTER TABLE chapter_versions ADD COLUMN pov_person TEXT',
+      'ALTER TABLE chapter_versions ADD COLUMN is_extra_pov INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE chapter_versions ADD COLUMN revisits_previous_scene INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE chapter_versions ADD COLUMN extra_pov_suggestion TEXT',
+    ];
+    for (const sql of povMigrations) {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Coluna já existe
+      }
+    }
   }
 
   // ===========================================================================
@@ -1010,6 +1036,12 @@ export class FictionDatabase {
       choicePrompt?: InteractiveChoicePrompt | null;
       illustrationSuggestion?: IllustrationSuggestion | null;
       timelineLabel?: string;
+      povRole?: ChapterPovRole;
+      povCharacterName?: string;
+      povPerson?: ChapterPovPerson;
+      isExtraPov?: boolean;
+      revisitsPreviousScene?: boolean;
+      extraPovSuggestion?: ExtraPovSuggestion | null;
     }
   ): Chapter {
     if (!this.getStory(userId, storyId)) throw new Error('História não encontrada.');
@@ -1032,8 +1064,9 @@ export class FictionDatabase {
         `INSERT INTO chapter_versions (
           id, chapter_id, story_id, user_id, version_number, title, content, word_count,
           status, is_active, direction_kind, choice_prompt, illustration_suggestion, timeline_label,
+          pov_role, pov_character_name, pov_person, is_extra_pov, revisits_previous_scene, extra_pov_suggestion,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         versionId,
@@ -1048,6 +1081,12 @@ export class FictionDatabase {
         input.choicePrompt ? JSON.stringify(input.choicePrompt) : null,
         input.illustrationSuggestion ? JSON.stringify(input.illustrationSuggestion) : null,
         input.timelineLabel ?? null,
+        input.povRole ?? null,
+        input.povCharacterName ?? null,
+        input.povPerson ?? null,
+        input.isExtraPov || input.povRole === 'extra' ? 1 : 0,
+        input.revisitsPreviousScene ? 1 : 0,
+        input.extraPovSuggestion ? JSON.stringify(input.extraPovSuggestion) : null,
         ts,
         ts
       );
@@ -1079,6 +1118,12 @@ export class FictionDatabase {
       choicePrompt?: InteractiveChoicePrompt | null;
       illustrationSuggestion?: IllustrationSuggestion | null;
       timelineLabel?: string;
+      povRole?: ChapterPovRole;
+      povCharacterName?: string;
+      povPerson?: ChapterPovPerson;
+      isExtraPov?: boolean;
+      revisitsPreviousScene?: boolean;
+      extraPovSuggestion?: ExtraPovSuggestion | null;
     }
   ): Chapter {
     const existing = this.getChapter(userId, storyId, chapterId);
@@ -1106,13 +1151,29 @@ export class FictionDatabase {
       )
       .run(storyId, previousActiveVersionId);
 
+    const prevV = existing.activeVersion;
+    const resolvedRole = input.povRole ?? prevV.povRole ?? null;
+    const resolvedIsExtra =
+      input.isExtraPov !== undefined
+        ? input.isExtraPov
+        : resolvedRole === 'extra' || Boolean(prevV.isExtraPov);
+    const resolvedRevisits =
+      input.revisitsPreviousScene !== undefined
+        ? input.revisitsPreviousScene
+        : Boolean(prevV.revisitsPreviousScene);
+    const resolvedExtraSuggestion =
+      input.extraPovSuggestion !== undefined
+        ? input.extraPovSuggestion
+        : prevV.extraPovSuggestion ?? null;
+
     this.db
       .prepare(
         `INSERT INTO chapter_versions (
           id, chapter_id, story_id, user_id, version_number, title, content, word_count,
           status, is_active, rewrite_instruction, direction_kind, choice_prompt, illustration_suggestion,
-          timeline_label, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`
+          timeline_label, pov_role, pov_character_name, pov_person, is_extra_pov,
+          revisits_previous_scene, extra_pov_suggestion, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         newVersionId,
@@ -1120,7 +1181,7 @@ export class FictionDatabase {
         storyId,
         userId,
         nextVersionNumber,
-        input.title.trim() || existing.activeVersion.title,
+        input.title.trim() || prevV.title,
         input.content,
         countWords(input.content),
         input.status ?? 'rascunho',
@@ -1128,7 +1189,13 @@ export class FictionDatabase {
         input.directionKind ?? null,
         input.choicePrompt ? JSON.stringify(input.choicePrompt) : null,
         input.illustrationSuggestion ? JSON.stringify(input.illustrationSuggestion) : null,
-        input.timelineLabel ?? existing.activeVersion.timelineLabel ?? null,
+        input.timelineLabel ?? prevV.timelineLabel ?? null,
+        resolvedRole,
+        input.povCharacterName ?? prevV.povCharacterName ?? null,
+        input.povPerson ?? prevV.povPerson ?? null,
+        resolvedIsExtra ? 1 : 0,
+        resolvedRevisits ? 1 : 0,
+        resolvedExtraSuggestion ? JSON.stringify(resolvedExtraSuggestion) : null,
         ts,
         ts
       );
@@ -1199,6 +1266,7 @@ export class FictionDatabase {
       status?: ChapterReviewStatus;
       choicePrompt?: InteractiveChoicePrompt | null;
       illustrationSuggestion?: IllustrationSuggestion | null;
+      extraPovSuggestion?: ExtraPovSuggestion | null;
     }
   ): Chapter {
     const existing = this.getChapter(userId, storyId, chapterId);
@@ -1211,7 +1279,7 @@ export class FictionDatabase {
     this.db
       .prepare(
         `UPDATE chapter_versions
-         SET title = ?, content = ?, word_count = ?, status = ?, choice_prompt = ?, illustration_suggestion = ?, updated_at = ?
+         SET title = ?, content = ?, word_count = ?, status = ?, choice_prompt = ?, illustration_suggestion = ?, extra_pov_suggestion = ?, updated_at = ?
          WHERE id = ? AND chapter_id = ? AND story_id = ?`
       )
       .run(
@@ -1232,6 +1300,13 @@ export class FictionDatabase {
             : null
           : target.illustrationSuggestion
             ? JSON.stringify(target.illustrationSuggestion)
+            : null,
+        patch.extraPovSuggestion !== undefined
+          ? patch.extraPovSuggestion
+            ? JSON.stringify(patch.extraPovSuggestion)
+            : null
+          : target.extraPovSuggestion
+            ? JSON.stringify(target.extraPovSuggestion)
             : null,
         ts,
         versionId,
@@ -1287,6 +1362,15 @@ export class FictionDatabase {
         null
       ),
       timelineLabel: row.timeline_label ? String(row.timeline_label) : undefined,
+      povRole: row.pov_role ? (row.pov_role as ChapterPovRole) : undefined,
+      povCharacterName: row.pov_character_name ? String(row.pov_character_name) : undefined,
+      povPerson: row.pov_person ? (row.pov_person as ChapterPovPerson) : undefined,
+      isExtraPov: Boolean(row.is_extra_pov),
+      revisitsPreviousScene: Boolean(row.revisits_previous_scene),
+      extraPovSuggestion: safeJsonParse<ExtraPovSuggestion | null>(
+        row.extra_pov_suggestion,
+        null
+      ),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -1911,8 +1995,9 @@ export class FictionDatabase {
               `INSERT OR IGNORE INTO chapter_versions (
                 id, chapter_id, story_id, user_id, version_number, title, content, word_count,
                 status, is_active, rewrite_instruction, direction_kind, choice_prompt,
-                illustration_suggestion, timeline_label, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                illustration_suggestion, timeline_label, pov_role, pov_character_name, pov_person,
+                is_extra_pov, revisits_previous_scene, extra_pov_suggestion, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .run(
               v.id,
@@ -1930,6 +2015,12 @@ export class FictionDatabase {
               v.choicePrompt ? JSON.stringify(v.choicePrompt) : null,
               v.illustrationSuggestion ? JSON.stringify(v.illustrationSuggestion) : null,
               v.timelineLabel ?? null,
+              v.povRole ?? null,
+              v.povCharacterName ?? null,
+              v.povPerson ?? null,
+              v.isExtraPov || v.povRole === 'extra' ? 1 : 0,
+              v.revisitsPreviousScene ? 1 : 0,
+              v.extraPovSuggestion ? JSON.stringify(v.extraPovSuggestion) : null,
               v.createdAt || nowIso(),
               v.updatedAt || nowIso()
             );

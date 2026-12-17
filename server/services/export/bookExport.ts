@@ -7,6 +7,7 @@ import type { BookExportConfig, Chapter, Story } from '../../../shared/types.js'
 export interface CleanBookChapter {
   number: number;
   title: string;
+  povSubtitle?: string;
   paragraphs: string[];
 }
 
@@ -50,11 +51,21 @@ export function buildCleanBookChapters(
     return true;
   });
 
-  return unique.map((ch, idx) => ({
-    number: idx + 1,
-    title: ch.activeVersion.title.trim() || `Capítulo ${idx + 1}`,
-    paragraphs: sanitizeNarrativeForBook(ch.activeVersion.content),
-  }));
+  return unique.map((ch, idx) => {
+    const v = ch.activeVersion;
+    const povName = v.povCharacterName?.trim();
+    const povSubtitle = povName
+      ? v.isExtraPov || v.povRole === 'extra'
+        ? `Capítulo Extra · ${povName}`
+        : povName
+      : undefined;
+    return {
+      number: idx + 1,
+      title: v.title.trim() || `Capítulo ${idx + 1}`,
+      povSubtitle,
+      paragraphs: sanitizeNarrativeForBook(v.content),
+    };
+  });
 }
 
 function resolveLocalImageBuffer(urlOrPath?: string): { buffer: Buffer; ext: string } | null {
@@ -267,7 +278,19 @@ export async function generateBookPdf(
           align: 'center',
         });
 
-      doc.moveDown(1.6);
+      if (ch.povSubtitle) {
+        doc
+          .moveDown(0.35)
+          .fillColor('#8B7477')
+          .font('Times-Italic')
+          .fontSize(10)
+          .text(ch.povSubtitle, {
+            width: contentWidth,
+            align: 'center',
+          });
+      }
+
+      doc.moveDown(1.4);
       doc.fillColor('#2B2223').font('Times-Roman').fontSize(10.5);
 
       ch.paragraphs.forEach((paragraph, pIdx) => {
@@ -527,6 +550,7 @@ nav a {
   <section>
     <div class="chapter-label">Capítulo ${ch.number}</div>
     <h1 class="chapter-title">${escapeXml(ch.title)}</h1>
+    ${ch.povSubtitle ? `<p style="text-align:center;font-style:italic;color:#8B7477;margin-top:-0.5em;margin-bottom:1.5em;">${escapeXml(ch.povSubtitle)}</p>` : ''}
 ${paragraphsHtml}
   </section>
 </body>
