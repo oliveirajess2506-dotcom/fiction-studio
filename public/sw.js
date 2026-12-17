@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fiction-studio-v11';
+const CACHE_NAME = 'fiction-studio-v12';
 const APP_SHELL = ['/', '/index.html', '/offline.html', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -22,6 +22,11 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
+
+  // Streams SSE em tempo real nunca devem ser interceptados pelo Service Worker
+  if (url.pathname.endsWith('/stream') || req.headers.get('accept')?.includes('text/event-stream')) {
+    return;
+  }
 
   // API requests: network first with clean JSON offline error
   if (url.pathname.startsWith('/api/')) {

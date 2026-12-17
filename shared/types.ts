@@ -404,6 +404,19 @@ export interface AIUsageSummary {
   }>;
 }
 
+export type ChapterGenerationMode = 'full_chapter' | 'quick_scene';
+
+export interface GenerationProgressPayload {
+  stage: 'queued' | 'preparing' | 'writing' | 'saving' | 'completed' | 'failed';
+  stageLabel: string;
+  partialTitle?: string;
+  partialText: string;
+  wordCount: number;
+  mode?: ChapterGenerationMode | 'rewrite';
+  model?: string;
+  elapsedMs?: number;
+}
+
 export interface GenerationJob {
   id: string;
   storyId: string;

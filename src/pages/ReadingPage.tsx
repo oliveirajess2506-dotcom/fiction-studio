@@ -22,13 +22,16 @@ import {
   Upload,
   UserPlus,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   Chapter,
+  ChapterGenerationMode,
   ChapterPovChoice,
   ChapterPovPerson,
   DirectionKind,
   GenerationJob,
+  GenerationProgressPayload,
   PointOfView,
   StoryDetail,
   StoryPacing,
@@ -127,6 +130,96 @@ export const ReadingPage: React.FC<Props> = ({
     effectiveJob.resultChapterId !== activeChapterId &&
     !dismissedJobIds.has(effectiveJob.id);
 
+  // Streaming progressivo ao vivo (SSE) + relógio de segundos decorridos
+  const [liveProgress, setLiveProgress] = useState<GenerationProgressPayload | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const liveStreamRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!effectiveJob || !isJobActive) {
+      setLiveProgress(null);
+      setElapsedSec(0);
+      return;
+    }
+
+    // Restaura imediatamente o texto parcial já escrito no servidor (se ela minimizou/reabriu o app)
+    if (effectiveJob.partialOutput) {
+      try {
+        const parsed = JSON.parse(effectiveJob.partialOutput) as GenerationProgressPayload;
+        if (parsed && typeof parsed.partialText === 'string') {
+          setLiveProgress(parsed);
+        }
+      } catch {
+        // ignora legado
+      }
+    }
+
+    const startedMs = new Date(effectiveJob.createdAt).getTime();
+    const updateElapsed = () => {
+      const diff = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+      setElapsedSec(Number.isFinite(diff) ? diff : 0);
+    };
+    updateElapsed();
+    const secTimer = window.setInterval(updateElapsed, 1000);
+
+    let es: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource(api.getGenerationJobStreamUrl(effectiveJob.id), {
+          withCredentials: true,
+        });
+        es.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data) as {
+              jobId: string;
+              status: GenerationJob['status'];
+              progress?: GenerationProgressPayload;
+              chapterId?: string | null;
+              resultChapterId?: string | null;
+              resultChapterNumber?: number | null;
+              errorMessage?: string | null;
+            };
+            if (payload.progress) {
+              setLiveProgress(payload.progress);
+            }
+            if (payload.status === 'completed' || payload.status === 'failed') {
+              es?.close();
+              setLocalStoryJob((prev) =>
+                prev && prev.id === payload.jobId
+                  ? {
+                      ...prev,
+                      status: payload.status,
+                      chapterId: payload.chapterId ?? prev.chapterId,
+                      resultChapterId: payload.resultChapterId ?? prev.resultChapterId,
+                      resultChapterNumber: payload.resultChapterNumber ?? prev.resultChapterNumber,
+                      errorMessage: payload.errorMessage ?? null,
+                    }
+                  : prev
+              );
+              if (payload.status === 'completed') {
+                void onRefresh().then(() => {
+                  if (payload.resultChapterId) {
+                    setActiveChapterId(payload.resultChapterId);
+                    setDismissedJobIds((prev) => new Set(prev).add(payload.jobId));
+                  }
+                });
+              }
+            }
+          } catch {
+            // ignora pacotes SSE inválidos
+          }
+        };
+      } catch {
+        // fallback silencioso para polling já existente no App.tsx
+      }
+    }
+
+    return () => {
+      window.clearInterval(secTimer);
+      es?.close();
+    };
+  }, [effectiveJob?.id, isJobActive, onRefresh]);
+
   // Quando a geração terminar enquanto a leitora ainda não tem capítulos (Cap 1), abre automaticamente
   useEffect(() => {
     if (
@@ -148,6 +241,7 @@ export const ReadingPage: React.FC<Props> = ({
 
   // Painel rápido acessível de continuação (Bottom Sheet / Floating Drawer)
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [generationMode, setGenerationMode] = useState<ChapterGenerationMode>('full_chapter');
 
   // Direção criativa + POV flexível (sem alternância rígida)
   const [showAdvancedDirection, setShowAdvancedDirection] = useState(false);
@@ -299,6 +393,9 @@ export const ReadingPage: React.FC<Props> = ({
     }
 
     try {
+      const effectiveMode: ChapterGenerationMode =
+        overrideExtra || story.chapters.length === 0 ? 'full_chapter' : generationMode;
+
       const res = await api.enqueueChapterGeneration(story.id, {
         userDirection: overrideExtra?.direction || directionText.trim() || undefined,
         directionKind,
@@ -312,6 +409,9 @@ export const ReadingPage: React.FC<Props> = ({
           (chosenRole === 'extra' ? extraPovRoleDesc.trim() || undefined : undefined),
         extraPovPerson: useExtraName ? extraPovPerson : undefined,
         revisitPreviousScene: revisitPreviousScene || undefined,
+        generationMode: effectiveMode,
+        targetChapterId:
+          effectiveMode === 'quick_scene' && currentChapter ? currentChapter.id : undefined,
         idempotencyKey: pendingKeyRef.current,
       });
 
@@ -332,10 +432,16 @@ export const ReadingPage: React.FC<Props> = ({
         setExtraPovRoleDesc('');
       }
 
+      setTimeout(() => {
+        liveStreamRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 140);
+
       onNotify(
         res.alreadyExisted
-          ? 'Já existe um capítulo sendo gerado em segundo plano para esta história.'
-          : 'Geração iniciada em segundo plano! Você pode sair, navegar ou minimizar o app.'
+          ? 'Já existe uma geração em andamento para esta história.'
+          : effectiveMode === 'quick_scene'
+            ? 'Escrevendo sua cena rápida ao vivo! Você também pode sair ou minimizar.'
+            : 'Escrevendo ao vivo em segundo plano! Você pode acompanhar aqui ou minimizar o app.'
       );
     } catch (err) {
       pendingKeyRef.current = null;
@@ -392,19 +498,23 @@ export const ReadingPage: React.FC<Props> = ({
   };
 
   const handleRewriteAI = async () => {
-    if (!currentChapter || !rewriteInstruction.trim()) return;
+    if (!currentChapter || !rewriteInstruction.trim() || isJobActive || rewriting) return;
     setRewriting(true);
     setErrorBanner(null);
     try {
-      const res = await api.rewriteChapterAI(story.id, currentChapter.id, {
+      const res = await api.enqueueChapterRewrite(story.id, currentChapter.id, {
         instruction: rewriteInstruction.trim(),
         directionKind: 'correcao',
       });
-      await onRefresh();
+      setLocalStoryJob(res.job);
+      onBackgroundJobStarted?.(res.job);
       setRewriteOpen(false);
       setRewriteInstruction('');
       setShowChapterTools(false);
-      onNotify(`Nova versão (v${res.chapter.activeVersion.versionNumber}) criada!`);
+      setTimeout(() => {
+        liveStreamRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 140);
+      onNotify('Reescrita iniciada ao vivo! A versão anterior continua preservada.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao reescrever capítulo.';
       setErrorBanner({
@@ -990,7 +1100,7 @@ export const ReadingPage: React.FC<Props> = ({
               ))}
           </div>
         </article>
-      ) : (
+      ) : !isJobActive ? (
         <div className="empty-state" style={{ marginBottom: 20 }}>
           <Sparkles size={30} style={{ color: 'var(--accent-antique)' }} />
           <h3>Pronta para começar a ler?</h3>
@@ -1005,9 +1115,70 @@ export const ReadingPage: React.FC<Props> = ({
             onClick={() => setSheetOpen(true)}
           >
             <Feather size={16} />
-            {isJobActive ? 'Gerando Capítulo 1 em segundo plano…' : 'Começar Capítulo 1'}
+            Começar Capítulo 1
           </button>
         </div>
+      ) : null}
+
+      {/* STREAMING PROGRESSIVO AO VIVO (O TEXTO APARECE CONFORME A IA ESCREVE) */}
+      {isJobActive && (
+        <article
+          ref={liveStreamRef}
+          className="reading-paper live-stream-paper"
+          aria-live="polite"
+        >
+          <div className="live-stream-header">
+            <div className="live-stream-badge">
+              <span className="live-pulse-dot" />
+              <span>
+                {liveProgress?.stageLabel ||
+                  (effectiveJob?.operation.startsWith('quick_scene')
+                    ? 'Escrevendo sua cena rápida ao vivo…'
+                    : effectiveJob?.operation.startsWith('rewrite_chapter')
+                      ? 'Reescrevendo capítulo ao vivo…'
+                      : 'Preparando contexto e abrindo a cena…')}
+              </span>
+            </div>
+            <span className="badge badge-wine" style={{ fontSize: '0.73rem' }}>
+              {liveProgress?.wordCount
+                ? `${liveProgress.wordCount} palavras · ${elapsedSec}s`
+                : `${elapsedSec}s`}
+            </span>
+          </div>
+
+          {liveProgress?.partialTitle && (
+            <h2 className="chapter-heading" style={{ marginBottom: 16 }}>
+              {liveProgress.partialTitle}
+            </h2>
+          )}
+
+          {liveProgress?.partialText ? (
+            <div className="literary-prose">
+              {liveProgress.partialText
+                .split(/\n+/)
+                .map((p) => p.trim())
+                .filter(Boolean)
+                .map((paragraph, idx, arr) => (
+                  <p key={idx}>
+                    {paragraph}
+                    {idx === arr.length - 1 && liveProgress.stage !== 'saving' && (
+                      <span className="stream-caret" aria-hidden="true" />
+                    )}
+                  </p>
+                ))}
+            </div>
+          ) : (
+            <div style={{ textAlign: 'center', padding: '18px 8px', color: 'var(--text-secondary)' }}>
+              <Loader2 size={24} className="spin-icon" style={{ color: 'var(--accent-wine)', marginBottom: 8 }} />
+              <p style={{ margin: '0 0 6px', fontSize: '0.92rem' }}>
+                O texto vai começar a aparecer aqui em poucos segundos…
+              </p>
+              <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                Se preferir, você pode sair da tela ou minimizar o app — a escrita continua no servidor e salva automaticamente.
+              </p>
+            </div>
+          )}
+        </article>
       )}
 
       {/* Sugestão opcional da IA de Capítulo Extra de outro personagem */}
@@ -1176,17 +1347,28 @@ export const ReadingPage: React.FC<Props> = ({
             <div className="reader-dock-info">
               <div className="reader-dock-title">
                 <Loader2 size={15} className="spin-icon" />
-                {effectiveJob?.status === 'queued'
-                  ? 'Aguardando na fila…'
-                  : `Gerando Capítulo ${story.chapters.length + 1}…`}
+                {liveProgress?.wordCount
+                  ? `Escrevendo ao vivo · ${liveProgress.wordCount} palavras (${elapsedSec}s)`
+                  : effectiveJob?.status === 'queued'
+                    ? `Iniciando… (${elapsedSec}s)`
+                    : effectiveJob?.operation.startsWith('quick_scene')
+                      ? `Escrevendo cena rápida… (${elapsedSec}s)`
+                      : effectiveJob?.operation.startsWith('rewrite_chapter')
+                        ? `Reescrevendo capítulo… (${elapsedSec}s)`
+                        : `Escrevendo Capítulo ${story.chapters.length + 1}… (${elapsedSec}s)`}
               </div>
               <div className="reader-dock-sub">
-                Pode sair ou minimizar — salvamos automaticamente
+                {liveProgress?.stageLabel || 'Pode sair ou minimizar — salvamos automaticamente'}
               </div>
             </div>
-            <span className="badge badge-wine" style={{ flexShrink: 0 }}>
-              {effectiveJob?.status === 'queued' ? 'Aguardando' : 'Gerando'}
-            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ flexShrink: 0 }}
+              onClick={() => liveStreamRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+            >
+              Ver ao vivo
+            </button>
           </>
         ) : isJobCompletedReady && effectiveJob?.resultChapterId ? (
           <>
@@ -1295,7 +1477,9 @@ export const ReadingPage: React.FC<Props> = ({
                 >
                   {story.chapters.length === 0
                     ? 'Começar Capítulo 1'
-                    : `Continuar — Capítulo ${story.chapters.length + 1}`}
+                    : generationMode === 'quick_scene' && currentChapter
+                      ? `Cena rápida — Cap. ${currentChapter.chapterNumber}`
+                      : `Continuar — Capítulo ${story.chapters.length + 1}`}
                 </h3>
                 <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 2 }}>
                   Ela: {povPlan.femaleChapterCount} cap. · Ele: {povPlan.maleChapterCount} cap.
@@ -1319,9 +1503,38 @@ export const ReadingPage: React.FC<Props> = ({
               </button>
             </div>
 
+            {/* 0. Modo de escrita: Capítulo Completo vs Cena Rápida / Flashback */}
+            {story.chapters.length > 0 && (
+              <div className="field" style={{ marginBottom: 10 }}>
+                <label>Formato da escrita</label>
+                <div className="mode-toggle-grid">
+                  <button
+                    type="button"
+                    className={`mode-toggle-btn ${generationMode === 'full_chapter' ? 'selected' : ''}`}
+                    onClick={() => setGenerationMode('full_chapter')}
+                  >
+                    <strong>
+                      <Feather size={14} /> Capítulo completo
+                    </strong>
+                    <small>Novo capítulo longo com desenvolvimento completo</small>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mode-toggle-btn ${generationMode === 'quick_scene' ? 'selected' : ''}`}
+                    onClick={() => setGenerationMode('quick_scene')}
+                  >
+                    <strong>
+                      <Zap size={14} /> Cena rápida / Flashback
+                    </strong>
+                    <small>Sonho, flashback ou trecho focado no Cap. atual (segundos)</small>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* 1. Escolha flexível de POV (sem alternância obrigatória) */}
             <div className="field" style={{ marginBottom: 10 }}>
-              <label>Ponto de vista deste capítulo (escolha livre)</label>
+              <label>Ponto de vista (escolha livre)</label>
               <div className="pov-choice-grid">
                 <button
                   type="button"
@@ -1409,18 +1622,26 @@ export const ReadingPage: React.FC<Props> = ({
 
             {/* 2. Campo de instruções adicionais */}
             <div className="field" style={{ marginBottom: 8 }}>
-              <label>Instruções adicionais (opcional)</label>
+              <label>
+                {generationMode === 'quick_scene'
+                  ? 'Descreva o flashback, sonho ou cena rápida'
+                  : 'Instruções adicionais (opcional)'}
+              </label>
               <textarea
                 className="textarea"
                 style={{ minHeight: 84 }}
-                placeholder="Dê alguma ideia, cena, diálogo ou ajuste — ou deixe em branco para a IA continuar naturalmente..."
+                placeholder={
+                  generationMode === 'quick_scene'
+                    ? 'Ex.: "Quero que ela tenha um flashback e um sonho ligados aos acontecimentos anteriores..."'
+                    : 'Dê alguma ideia, cena, diálogo ou ajuste — ou deixe em branco para a IA continuar naturalmente...'
+                }
                 value={directionText}
                 onChange={(e) => setDirectionText(e.target.value)}
               />
             </div>
 
             {/* 3. Mesmo acontecimento sob outra perspectiva */}
-            {story.chapters.length > 0 && (
+            {story.chapters.length > 0 && generationMode === 'full_chapter' && (
               <label
                 style={{
                   display: 'flex',
@@ -1546,15 +1767,21 @@ export const ReadingPage: React.FC<Props> = ({
               }
               onClick={() => handleStartBackgroundGeneration()}
             >
-              <Feather size={17} />
+              {generationMode === 'quick_scene' && story.chapters.length > 0 ? (
+                <Zap size={17} />
+              ) : (
+                <Feather size={17} />
+              )}
               {submittingJob
-                ? 'Iniciando em segundo plano…'
+                ? 'Iniciando ao vivo…'
                 : story.chapters.length === 0
-                  ? 'Escrever Capítulo 1 (em segundo plano)'
-                  : `Continuar — Capítulo ${story.chapters.length + 1}`}
+                  ? 'Escrever Capítulo 1 (ao vivo)'
+                  : generationMode === 'quick_scene' && currentChapter
+                    ? `Adicionar cena rápida ao Cap. ${currentChapter.chapterNumber}`
+                    : `Continuar — Capítulo ${story.chapters.length + 1}`}
             </button>
             <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textAlign: 'center', margin: '8px 0 0' }}>
-              A escrita continua no servidor mesmo se você sair da tela, minimizar ou fechar o navegador.
+              O texto aparece ao vivo enquanto escreve — e continua no servidor mesmo se você minimizar ou sair.
             </p>
           </div>
         </div>

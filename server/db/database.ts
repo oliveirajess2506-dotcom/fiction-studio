@@ -1129,6 +1129,8 @@ export class FictionDatabase {
       isExtraPov?: boolean;
       revisitsPreviousScene?: boolean;
       extraPovSuggestion?: ExtraPovSuggestion | null;
+      /** Quando true (ex.: cena rápida/flashback anexado ao capítulo), preserva memórias da versão anterior em vez de invalidá-las */
+      preservePreviousMemories?: boolean;
     }
   ): Chapter {
     const existing = this.getChapter(userId, storyId, chapterId);
@@ -1145,16 +1147,19 @@ export class FictionDatabase {
     this.db.prepare('UPDATE chapter_versions SET is_active = 0 WHERE chapter_id = ?').run(chapterId);
 
     // Desativar fatos de memória e eventos de cronologia ligados exclusivamente à versão substituída
-    this.db
-      .prepare(
-        'UPDATE story_memory_entries SET is_active = 0, updated_at = ? WHERE story_id = ? AND source_chapter_version_id = ?'
-      )
-      .run(ts, storyId, previousActiveVersionId);
-    this.db
-      .prepare(
-        'UPDATE timeline_events SET is_active = 0 WHERE story_id = ? AND source_chapter_version_id = ?'
-      )
-      .run(storyId, previousActiveVersionId);
+    // (exceto quando estamos apenas anexando uma cena rápida/flashback preservando o texto anterior)
+    if (!input.preservePreviousMemories) {
+      this.db
+        .prepare(
+          'UPDATE story_memory_entries SET is_active = 0, updated_at = ? WHERE story_id = ? AND source_chapter_version_id = ?'
+        )
+        .run(ts, storyId, previousActiveVersionId);
+      this.db
+        .prepare(
+          'UPDATE timeline_events SET is_active = 0 WHERE story_id = ? AND source_chapter_version_id = ?'
+        )
+        .run(storyId, previousActiveVersionId);
+    }
 
     const prevV = existing.activeVersion;
     const resolvedRole = input.povRole ?? prevV.povRole ?? null;
@@ -1879,12 +1884,32 @@ export class FictionDatabase {
     return this.mapGenerationJob(r);
   }
 
+  /**
+   * Expira automaticamente jobs presos em queued/running sem atualização há mais de maxAgeMs (padrão 3 min),
+   * impedindo que uma conexão travada bloqueie a história indefinidamente.
+   */
+  public expireStaleGenerationJobs(maxAgeMs = 180_000): number {
+    const cutoffIso = new Date(Date.now() - maxAgeMs).toISOString();
+    const ts = nowIso();
+    const res = this.db
+      .prepare(
+        `UPDATE generation_jobs
+         SET status = 'failed',
+             error_message = COALESCE(error_message, 'A geração expirou por demora excessiva do servidor de IA. Toque em Tentar novamente.'),
+             updated_at = ?
+         WHERE status IN ('queued', 'running') AND updated_at < ?`
+      )
+      .run(ts, cutoffIso);
+    return Number(res.changes || 0);
+  }
+
   public findActiveGenerationJobForStory(userId: string, storyId: string): GenerationJob | null {
+    this.expireStaleGenerationJobs();
     const r = this.db
       .prepare(
         `SELECT * FROM generation_jobs
          WHERE user_id = ? AND story_id = ? AND status IN ('queued', 'running')
-           AND operation LIKE 'generate_chapter%'
+           AND (operation LIKE 'generate_chapter%' OR operation LIKE 'quick_scene%' OR operation LIKE 'rewrite_chapter%')
          ORDER BY created_at DESC LIMIT 1`
       )
       .get(userId, storyId) as Record<string, unknown> | undefined;
@@ -1907,10 +1932,12 @@ export class FictionDatabase {
   }
 
   public listStoryGenerationJobs(userId: string, storyId: string, limit = 10): GenerationJob[] {
+    this.expireStaleGenerationJobs();
     const rows = this.db
       .prepare(
         `SELECT * FROM generation_jobs
-         WHERE user_id = ? AND story_id = ? AND operation LIKE 'generate_chapter%'
+         WHERE user_id = ? AND story_id = ?
+           AND (operation LIKE 'generate_chapter%' OR operation LIKE 'quick_scene%' OR operation LIKE 'rewrite_chapter%')
          ORDER BY created_at DESC LIMIT ?`
       )
       .all(userId, storyId, limit) as Record<string, unknown>[];
@@ -1918,10 +1945,12 @@ export class FictionDatabase {
   }
 
   public listActiveAndRecentGenerationJobs(userId: string, limit = 15): GenerationJob[] {
+    this.expireStaleGenerationJobs();
     const rows = this.db
       .prepare(
         `SELECT * FROM generation_jobs
-         WHERE user_id = ? AND operation LIKE 'generate_chapter%'
+         WHERE user_id = ?
+           AND (operation LIKE 'generate_chapter%' OR operation LIKE 'quick_scene%' OR operation LIKE 'rewrite_chapter%')
          ORDER BY updated_at DESC LIMIT ?`
       )
       .all(userId, limit) as Record<string, unknown>[];

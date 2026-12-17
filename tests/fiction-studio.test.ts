@@ -8,11 +8,15 @@ import {
   auditContentSafety,
   buildNarrativeSystemPrompt,
   computeNextPovPlan,
+  extractLiveProseFromStream,
+  parseStreamedChapterResponse,
+  selectSmartMemories,
   validateTimeSkip,
 } from '../server/services/narrative/engine.js';
 import {
   enqueueChapterGenerationJob,
   retryChapterGenerationJob,
+  subscribeToGenerationJob,
   waitForBackgroundJob,
 } from '../server/services/narrative/backgroundJobs.js';
 import { researchPublicFigure } from '../server/services/research/publicFigure.js';
@@ -886,5 +890,178 @@ describe('Fiction Studio — Suite Completa dos 12 Testes Obrigatórios', () => 
     expect(reopenedDb.getGenerationJob(bgUser.id, stale.id)?.status).toBe('failed');
 
     reopenedDb.close();
+  });
+
+  it('Teste 15 — Streaming progressivo ao vivo, contexto inteligente, modo Cena Rápida/Flashback e expiração de jobs travados', async () => {
+    // 1. Extração progressiva limpa durante streaming (sem vazar cabeçalhos ou ===METADADOS===)
+    const partialChunk1 = '===TITULO===\nEcos da Chuva\n===POV===\nprotagonista_ela | Morwenna | revisits:false\n===TEXTO===\nEu acordei com o som da chuva contra o vidro.';
+    const live1 = extractLiveProseFromStream(partialChunk1);
+    expect(live1.stage).toBe('writing');
+    expect(live1.partialTitle).toBe('Ecos da Chuva');
+    expect(live1.partialText).toBe('Eu acordei com o som da chuva contra o vidro.');
+    expect(live1.wordCount).toBe(10);
+
+    const partialChunk2 = `${partialChunk1}\n\nNa memória, o sorriso de George ainda parecia próximo.\n===METADADOS===\n{"timelineLabel":"Noite chuvosa"`;
+    const live2 = extractLiveProseFromStream(partialChunk2);
+    expect(live2.stage).toBe('saving');
+    expect(live2.partialText).not.toContain('===METADADOS===');
+    expect(live2.partialText).toContain('sorriso de George');
+
+    // 2. Parser resiliente lê formato delimitado completo (mesmo se metadados vierem compactos)
+    const fullRaw = `${partialChunk1}\n\nNa memória, o sorriso de George ainda parecia próximo.\n===METADADOS===\n{"timelineLabel":"Noite chuvosa","memoryUpdates":[{"layer":"criacao_original","category":"acontecimento","title":"Sonho de Morwenna","content":"Ela teve um flashback do reencontro.","importance":"media"}]}`;
+    const parsed = parseStreamedChapterResponse(fullRaw);
+    expect(parsed.title).toBe('Ecos da Chuva');
+    expect(parsed.povRole).toBe('protagonista_ela');
+    expect(parsed.povCharacterName).toBe('Morwenna');
+    expect(parsed.revisitsPreviousScene).toBe(false);
+    expect(parsed.content).toContain('Eu acordei com o som da chuva');
+    expect(parsed.timelineLabel).toBe('Noite chuvosa');
+    expect(parsed.memoryUpdates).toHaveLength(1);
+
+    // 3. Seleção inteligente de memórias mantém Pedido Original + altas + recentes e evita bloat ilimitado
+    const perfStory = db.createStory(user.id, {
+      title: 'História Longa de Performance',
+      modality: 'existing_universe',
+      universeName: 'Harry Potter',
+      premise: 'Morwenna e George reconstruindo a vida após a guerra.',
+    });
+    const morwenna = db.createCharacter(user.id, perfStory.id, {
+      name: 'Morwenna',
+      role: 'protagonista',
+      origin: 'original',
+      personality: 'Sensível, reservada e corajosa',
+      visualProfile: {
+        hair: 'cabelo castanho longo ondulado com mecha prateada',
+        eyeColor: 'olhos verdes escuros',
+        skinTone: 'pele clara',
+        faceShape: 'oval',
+        physicalTraits: 'sardas leves',
+        signatureClothing: 'casaco de lã vinho',
+        distinctiveElements: 'colar de prata antigo',
+      },
+    });
+    expect(morwenna.visualProfile.hair).toContain('mecha prateada');
+
+    // Adiciona Pedido Original + 30 memórias de continuidade
+    db.addMemory(user.id, perfStory.id, {
+      layer: 'alteracao_fanfic',
+      category: 'decisao_usuaria',
+      title: 'Pedido Original da Usuária',
+      content: 'Morwenna foi criada pelos avós e guarda memórias marcantes.',
+      importance: 'alta',
+    });
+    for (let i = 1; i <= 30; i++) {
+      db.addMemory(user.id, perfStory.id, {
+        layer: 'criacao_original',
+        category: 'acontecimento',
+        title: `Fato ${i}`,
+        content: `Detalhe narrativo do capítulo ${i}.`,
+        importance: i % 5 === 0 ? 'alta' : 'baixa',
+      });
+    }
+
+    const detail = db.getStoryDetail(user.id, perfStory.id)!;
+    const smart = selectSmartMemories(detail.memories);
+    expect(smart.length).toBeLessThanOrEqual(21);
+    expect(smart.some((m) => m.title.includes('Pedido Original'))).toBe(true);
+    expect(smart.some((m) => m.title === 'Fato 30')).toBe(true);
+
+    // Prompt de escrita omite visualProfile de ilustração (mantendo-o intacto no banco) mas preserva personalidade!
+    const prompt = buildNarrativeSystemPrompt({
+      literaryProfile: db.getLiteraryProfile(user.id),
+      contentLimits: db.getContentLimits(user.id),
+      story: detail,
+      characters: detail.characters,
+      memories: detail.memories,
+      timeline: detail.timeline,
+      projects: detail.projects,
+      subplots: detail.subplots,
+    });
+    expect(prompt).toContain('Sensível, reservada e corajosa');
+    expect(prompt).not.toContain('casaco de lã vinho');
+
+    // 4. Modo Cena Rápida (anexar flashback como nova versão) preserva versão anterior e memórias anteriores!
+    const ch1 = db.createChapter(user.id, perfStory.id, {
+      title: 'A Loja no Beco Diagonal',
+      content: 'O sino da loja tocou quando o vento frio entrou pela fresta da porta.',
+      povRole: 'protagonista_ela',
+      povCharacterName: 'Morwenna',
+      povPerson: 'primeira_pessoa',
+    });
+    const ch1Memory = db.addMemory(user.id, perfStory.id, {
+      layer: 'criacao_original',
+      category: 'acontecimento',
+      title: 'Chegada ao Beco Diagonal',
+      content: 'Morwenna entrou na loja sob chuva fina.',
+      importance: 'media',
+      sourceChapterVersionId: ch1.activeVersionId,
+    });
+
+    const appended = db.addChapterVersion(user.id, perfStory.id, ch1.id, {
+      title: ch1.activeVersion.title,
+      content: `${ch1.activeVersion.content}\n\nNaquela noite, o sonho trouxe de volta a voz dos meus avós.`,
+      rewriteInstruction: 'Cena rápida adicionada: flashback e sonho',
+      preservePreviousMemories: true,
+    });
+    expect(appended.versionCount).toBe(2);
+    expect(appended.activeVersion.content).toContain('o sonho trouxe de volta');
+    // Memória do capítulo original permanece 100% ativa!
+    const activeMems = db.listMemories(user.id, perfStory.id);
+    expect(activeMems.some((m) => m.id === ch1Memory.id)).toBe(true);
+
+    // 5. Streaming ao vivo pelo barramento SSE de backgroundJobs + persistência de partialOutput
+    const receivedEvents: string[] = [];
+    const jobRes = enqueueChapterGenerationJob(
+      db,
+      user.id,
+      perfStory.id,
+      { generationMode: 'quick_scene', targetChapterId: ch1.id, userDirection: 'Flashback rápido' },
+      {
+        runner: async (tDb, tUser, tStory, _inp, opts) => {
+          opts?.onProgress?.({
+            stage: 'writing',
+            stageLabel: 'Escrevendo cena ao vivo...',
+            partialTitle: 'A Loja no Beco Diagonal',
+            partialText: 'Primeiro parágrafo fluindo ao vivo...',
+            wordCount: 5,
+            mode: 'quick_scene',
+          });
+          await new Promise((r) => setTimeout(r, 20));
+          const updated = tDb.addChapterVersion(tUser, tStory, ch1.id, {
+            title: 'A Loja no Beco Diagonal',
+            content: 'Texto original\n\nPrimeiro parágrafo fluindo ao vivo...',
+            preservePreviousMemories: true,
+          });
+          return {
+            chapter: updated,
+            tokensUsed: 320,
+            provider: 'gemini',
+            model: 'gemini-3.8-flash',
+            memoryAddedCount: 0,
+          };
+        },
+      }
+    );
+
+    const unsub = subscribeToGenerationJob(jobRes.job.id, (ev) => {
+      receivedEvents.push(`${ev.status}:${ev.progress.stage}:${ev.progress.wordCount}`);
+    });
+    await waitForBackgroundJob(jobRes.job.id);
+    unsub();
+
+    expect(receivedEvents.some((e) => e.startsWith('running:writing:5'))).toBe(true);
+    expect(receivedEvents.some((e) => e.startsWith('completed:completed'))).toBe(true);
+
+    // 6. Expiração automática de job travado há mais de 3 minutos
+    const zombie = db.createGenerationJob(
+      user.id,
+      perfStory.id,
+      'generate_chapter_99',
+      'Job travado',
+      null,
+      { status: 'running' }
+    );
+    expect(db.expireStaleGenerationJobs(0)).toBeGreaterThanOrEqual(1);
+    expect(db.getGenerationJob(user.id, zombie.id)?.status).toBe('failed');
   });
 });

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   Chapter,
+  ChapterGenerationMode,
   ChapterPovChoice,
   ChapterPovPerson,
   ChapterPovRole,
@@ -8,6 +9,7 @@ import type {
   ContentLimits,
   DirectionKind,
   ExtraPovSuggestion,
+  GenerationProgressPayload,
   IllustrationSuggestion,
   InteractiveChoicePrompt,
   LifeDimension,
@@ -72,6 +74,44 @@ export function auditContentSafety(
   }
 
   return { safe: violations.length === 0, violations };
+}
+
+/**
+ * Seleciona um subconjunto inteligente das memórias do Caderno da História para cada chamada à IA:
+ * - Preserva SEMPRE decisões/pedidos originais da usuária (nunca descartados)
+ * - Mantém até 10 fatos de importância 'alta' (mais recentes)
+ * - Mantém até 10 fatos recentes complementares de continuidade ('media' / 'baixa')
+ * Evita que histórias longas (10, 20, 50 capítulos) inflem o prompt sem prejudicar a continuidade.
+ */
+export function selectSmartMemories(
+  memories: StoryMemoryEntry[],
+  options?: { maxHigh?: number; maxRecent?: number }
+): StoryMemoryEntry[] {
+  const maxHigh = options?.maxHigh ?? 10;
+  const maxRecent = options?.maxRecent ?? 10;
+  const active = memories.filter((m) => m.isActive !== false);
+
+  const selectedIds = new Set<string>();
+
+  // 1. Decisões e pedido original da usuária — prioridade absoluta
+  for (const m of active) {
+    if (m.category === 'decisao_usuaria' || m.title.toLowerCase().includes('pedido original')) {
+      selectedIds.add(m.id);
+    }
+  }
+
+  // 2. Memórias de alta importância (mais recentes primeiro)
+  const highPriority = active
+    .filter((m) => m.importance === 'alta' && !selectedIds.has(m.id))
+    .slice(-maxHigh);
+  for (const m of highPriority) selectedIds.add(m.id);
+
+  // 3. Memórias recentes de continuidade (para manter acontecimentos frescos)
+  const recentOthers = active.filter((m) => !selectedIds.has(m.id)).slice(-maxRecent);
+  for (const m of recentOthers) selectedIds.add(m.id);
+
+  // Preserva a ordem cronológica original
+  return active.filter((m) => selectedIds.has(m.id));
 }
 
 function describePacing(pacing: StoryPacing): string {
@@ -146,14 +186,19 @@ export function buildNarrativeSystemPrompt(params: {
 - REGRA GRAMATICAL POR PROTAGONISTA: Se você narrar pela protagonista feminina (${povPlan.femaleProtagonistName}), escreva em PRIMEIRA PESSOA ("eu"). Se você narrar pelo protagonista masculino (${povPlan.maleProtagonistName}), escreva em ${malePovDescription}.`
     : `- Protagonista feminina (ela): 1ª pessoa ("eu").\n- Protagonista masculino (ele): ${malePovDescription}.\n- Sem alternância rígida fixa: ambos os protagonistas precisam ser desenvolvidos ao longo da história.`;
 
-  const canonMemories = memories.filter((m) => m.layer === 'canone');
-  const auMemories = memories.filter((m) => m.layer === 'alteracao_fanfic');
-  const originalMemories = memories.filter((m) => m.layer === 'criacao_original');
+  const smartMemories = selectSmartMemories(memories);
+  const canonMemories = smartMemories.filter((m) => m.layer === 'canone');
+  const auMemories = smartMemories.filter((m) => m.layer === 'alteracao_fanfic');
+  const originalMemories = smartMemories.filter((m) => m.layer === 'criacao_original');
 
   const activeDimensions = new Set(subplots.filter((s) => s.status === 'ativa').map((s) => s.dimension));
+  const relevantSubplots =
+    subplots.length > 4
+      ? subplots.filter((s) => s.status !== 'concluida').slice(-8)
+      : subplots;
   const livingWorldReminder =
-    subplots.length > 0
-      ? subplots
+    relevantSubplots.length > 0
+      ? relevantSubplots
           .map(
             (s) =>
               `- [${s.dimension}] ${s.title} (${s.status}) | Envolvidos: ${
@@ -182,34 +227,29 @@ export function buildNarrativeSystemPrompt(params: {
         : `MODALIDADE: HISTÓRIA TOTALMENTE ORIGINAL.
 - Construa personagens tridimensionais com passado, família, amizades, profissão, defeitos, medos e objetivos coerentes com tudo que já foi estabelecido no Caderno da História.`;
 
+  // Otimização de contexto: omite visualProfile de ilustração (cabelo/pele/roupas detalhadas continuam intactos no banco e no imageService.ts)
+  // e mantém 100% da profundidade psicológica, relações, profissão, estado atual e adaptações ficcionais.
   const charactersBlock =
     characters.length > 0
       ? characters
           .map((c) => {
-            const visual = [
-              c.visualProfile.hair && `cabelo: ${c.visualProfile.hair}`,
-              c.visualProfile.eyeColor && `olhos: ${c.visualProfile.eyeColor}`,
-              c.visualProfile.skinTone && `pele: ${c.visualProfile.skinTone}`,
-              c.visualProfile.physicalTraits && `traços: ${c.visualProfile.physicalTraits}`,
-              c.visualProfile.signatureClothing && `estilo: ${c.visualProfile.signatureClothing}`,
-            ]
+            const relations = [c.familyRelations, c.friendships, c.romanticDynamics]
               .filter(Boolean)
-              .join('; ');
+              .join(' | ');
+            const innerWorld = [c.hobbiesAndInterests, c.goals, c.fearsAndFlaws]
+              .filter(Boolean)
+              .join(' | ');
             return `• ${c.name} [${c.role} | origem: ${c.origin}${c.age ? ` | idade: ${c.age}` : ''}${
               c.profession ? ` | profissão: ${c.profession}` : ''
             }]
   - Personalidade: ${c.personality || 'em desenvolvimento'}
-  - Estado atual: ${c.currentState || 'inicial'}
-  - Relações familiares/amizades/romance: ${[c.familyRelations, c.friendships, c.romanticDynamics]
-    .filter(Boolean)
-    .join(' | ') || 'em construção'}
-  - Interesses/objetivos/medos: ${[c.hobbiesAndInterests, c.goals, c.fearsAndFlaws]
-    .filter(Boolean)
-    .join(' | ') || 'em construção'}${
+  - Estado atual: ${c.currentState || 'inicial'}${
+              relations ? `\n  - Relações: ${relations}` : ''
+            }${innerWorld ? `\n  - Interesses/objetivos/medos: ${innerWorld}` : ''}${
               c.publicContext ? `\n  - Contexto público confirmado: ${c.publicContext}` : ''
             }${
               c.fictionalAdaptations ? `\n  - Adaptações ficcionais desta história: ${c.fictionalAdaptations}` : ''
-            }${visual ? `\n  - Aparência registrada: ${visual}` : ''}`;
+            }`;
           })
           .join('\n')
       : 'Nenhum personagem fixado ainda — desenvolva organicamente respeitando a premissa.';
@@ -231,7 +271,7 @@ export function buildNarrativeSystemPrompt(params: {
   const timelineBlock =
     timeline.length > 0
       ? timeline
-          .slice(-12)
+          .slice(-8)
           .map(
             (t) =>
               `- [${t.storyDateLabel}${t.timeOfDay ? `, ${t.timeOfDay}` : ''}${
@@ -459,7 +499,180 @@ export interface GenerateChapterInput {
   extraPovRoleDescription?: string;
   extraPovPerson?: ChapterPovPerson;
   revisitPreviousScene?: boolean;
+  /** 'full_chapter' (padrão) gera um novo capítulo completo; 'quick_scene' gera flashback/sonho/cena rápida e anexa ao capítulo atual em segundos */
+  generationMode?: ChapterGenerationMode;
+  /** Capítulo alvo opcional para anexar em modo quick_scene */
+  targetChapterId?: string;
   providerOverride?: Story['modality'] extends never ? never : undefined;
+}
+
+export interface ChapterGenerationCallbacks {
+  existingJobId?: string;
+  onProgress?: (progress: GenerationProgressPayload) => void;
+}
+
+function countWordsQuick(text: string): number {
+  const clean = text.trim();
+  if (!clean) return 0;
+  return clean.split(/\s+/).length;
+}
+
+/**
+ * Extrai a prosa limpa em tempo real durante o streaming da IA (formato delimitado por ===TEXTO===),
+ * removendo cabeçalhos técnicos e parando antes de ===METADADOS=== para que a usuária leia
+ * os parágrafos fluindo imediatamente na tela sem ruído técnico.
+ */
+export function extractLiveProseFromStream(accumulated: string): {
+  stage: 'preparing' | 'writing' | 'saving';
+  partialTitle?: string;
+  partialText: string;
+  wordCount: number;
+} {
+  const titleMatch = accumulated.match(/===\s*T[IÍ]TULO\s*===\s*\r?\n([^\r\n]+)/i);
+  const partialTitle = titleMatch?.[1]?.trim().replace(/^["']|["']$/g, '') || undefined;
+
+  const textMarkerMatch = accumulated.match(/===\s*TEXTO\s*===\s*\r?\n?/i);
+  if (textMarkerMatch && textMarkerMatch.index !== undefined) {
+    const startIdx = textMarkerMatch.index + textMarkerMatch[0].length;
+    const afterText = accumulated.slice(startIdx);
+    const metaMarkerMatch = afterText.match(/\r?\n?===\s*METADADOS\s*===/i);
+    if (metaMarkerMatch && metaMarkerMatch.index !== undefined) {
+      const prose = afterText.slice(0, metaMarkerMatch.index).trim();
+      return {
+        stage: 'saving',
+        partialTitle,
+        partialText: prose,
+        wordCount: countWordsQuick(prose),
+      };
+    }
+    // Remove fragmento incompleto de marcador no final do stream (ex.: "\n===META")
+    const cleanProse = afterText.replace(/\r?\n?={1,3}\s*[A-ZÁÉÍÓÚÃÕÇ]*$/i, '').trimStart();
+    return {
+      stage: cleanProse.length > 0 ? 'writing' : 'preparing',
+      partialTitle,
+      partialText: cleanProse,
+      wordCount: countWordsQuick(cleanProse),
+    };
+  }
+
+  // Fallback: se o modelo começou a escrever prosa diretamente sem cabeçalho (e não é JSON)
+  const trimmed = accumulated.trimStart();
+  if (trimmed.length > 60 && !trimmed.startsWith('{') && !trimmed.startsWith('```') && !trimmed.startsWith('===')) {
+    const cleanProse = trimmed.replace(/\r?\n?={1,3}\s*[A-ZÁÉÍÓÚÃÕÇ]*$/i, '');
+    return {
+      stage: 'writing',
+      partialTitle,
+      partialText: cleanProse,
+      wordCount: countWordsQuick(cleanProse),
+    };
+  }
+
+  return {
+    stage: 'preparing',
+    partialTitle,
+    partialText: '',
+    wordCount: 0,
+  };
+}
+
+/**
+ * Parser resiliente para o formato streaming-first (===TITULO=== / ===POV=== / ===TEXTO=== / ===METADADOS===),
+ * com fallback automático para JSON completo ou prosa simples caso o modelo ignore marcadores.
+ */
+export function parseStreamedChapterResponse(
+  raw: string,
+  fallbackTitle = 'Novo Capítulo'
+): GeneratedChapterPayload {
+  const cleaned = raw.trim();
+
+  // 1. Formato delimitado prose-first (padrão rápido com streaming)
+  const textMarker = cleaned.match(/===\s*TEXTO\s*===\s*\r?\n?/i);
+  if (textMarker && textMarker.index !== undefined) {
+    const titleMatch = cleaned.match(/===\s*T[IÍ]TULO\s*===\s*\r?\n([^\r\n]+)/i);
+    const povMatch = cleaned.match(/===\s*POV\s*===\s*\r?\n([^\r\n]+)/i);
+
+    const proseStart = textMarker.index + textMarker[0].length;
+    const afterProseStart = cleaned.slice(proseStart);
+    const metaMarker = afterProseStart.match(/\r?\n===\s*METADADOS\s*===\s*\r?\n?/i);
+
+    const prose = (
+      metaMarker && metaMarker.index !== undefined
+        ? afterProseStart.slice(0, metaMarker.index)
+        : afterProseStart
+    ).trim();
+
+    let meta: Partial<GeneratedChapterPayload> = {};
+    if (metaMarker && metaMarker.index !== undefined) {
+      const metaRaw = afterProseStart.slice(metaMarker.index + metaMarker[0].length).trim();
+      if (metaRaw) {
+        try {
+          meta = parseJsonResponse<Partial<GeneratedChapterPayload>>(metaRaw);
+        } catch {
+          // Mesmo se os metadados vierem cortados, preserva 100% da prosa escrita!
+          meta = {};
+        }
+      }
+    }
+
+    let parsedPovRole: ChapterPovRole | undefined = meta.povRole;
+    let parsedPovName: string | undefined = meta.povCharacterName;
+    let parsedRevisits: boolean | undefined = meta.revisitsPreviousScene;
+
+    if (povMatch?.[1]) {
+      const parts = povMatch[1].split('|').map((s) => s.trim());
+      const roleToken = (parts[0] || '').toLowerCase();
+      if (
+        roleToken === 'protagonista_ela' ||
+        roleToken === 'protagonista_ele' ||
+        roleToken === 'extra'
+      ) {
+        parsedPovRole = roleToken;
+      }
+      if (parts[1] && !parts[1].toLowerCase().startsWith('revisits:')) {
+        parsedPovName = parts[1];
+      }
+      const revisitPart = parts.find((p) => /revisits\s*:/i.test(p));
+      if (revisitPart) {
+        parsedRevisits = /true/i.test(revisitPart);
+      }
+    }
+
+    const title =
+      titleMatch?.[1]?.trim().replace(/^["']|["']$/g, '') || meta.title || fallbackTitle;
+
+    return {
+      ...meta,
+      title,
+      content: prose,
+      povRole: parsedPovRole,
+      povCharacterName: parsedPovName,
+      revisitsPreviousScene: parsedRevisits,
+    };
+  }
+
+  // 2. Fallback: se o modelo devolveu JSON puro
+  if (cleaned.startsWith('{') || cleaned.startsWith('```json') || cleaned.startsWith('```')) {
+    try {
+      const jsonPayload = parseJsonResponse<GeneratedChapterPayload>(cleaned);
+      if (jsonPayload.content) return jsonPayload;
+    } catch {
+      // Continua para fallback de prosa pura
+    }
+  }
+
+  // 3. Fallback final: prosa direta sem delimitadores
+  const lines = cleaned.split(/\r?\n/);
+  const firstLine = lines[0]?.trim() || '';
+  if (lines.length > 2 && firstLine.length > 2 && firstLine.length <= 90 && !firstLine.endsWith('.')) {
+    return {
+      title: firstLine.replace(/^#+\s*/, '').replace(/^["']|["']$/g, ''),
+      content: lines.slice(1).join('\n').trim(),
+    };
+  }
+  return {
+    title: fallbackTitle,
+    content: cleaned,
+  };
 }
 
 function buildChapterPovHistory(chapters: Chapter[]): string {
@@ -487,6 +700,49 @@ function buildChapterPovHistory(chapters: Chapter[]): string {
       return `- Cap. ${ch.chapterNumber} (${roleLabel}${charLabel}${personLabel}${revisitTag}): "${ch.activeVersion.title}"`;
     })
     .join('\n');
+}
+
+/**
+ * Monta o contexto otimizado dos capítulos anteriores:
+ * - Resumo compacto (1 linha cada) de até 3 capítulos anteriores ao último
+ * - Trecho final completo (~1900 chars) do capítulo imediatamente anterior para preservar voz e gancho exato
+ */
+function buildSmartRecentChaptersContext(chapters: Chapter[]): string {
+  if (chapters.length === 0) {
+    return 'Este é o primeiro capítulo da história. Estabeleça atmosfera, voz narrativa, mundo vivo e a dinâmica inicial sem pressa, seguindo 100% a premissa e os personagens acima.';
+  }
+  const ordered = [...chapters].sort((a, b) => a.chapterNumber - b.chapterNumber);
+  const lastChapter = ordered[ordered.length - 1];
+  const earlierChapters = ordered.slice(Math.max(0, ordered.length - 4), ordered.length - 1);
+
+  const parts: string[] = [];
+  if (earlierChapters.length > 0) {
+    parts.push(
+      `RESUMO DOS CAPÍTULOS RECENTES ANTERIORES:\n${earlierChapters
+        .map((c) => {
+          const snippet = c.activeVersion.content
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(-220);
+          return `- Cap. ${c.chapterNumber}${
+            c.activeVersion.povCharacterName ? ` [POV: ${c.activeVersion.povCharacterName}]` : ''
+          } "${c.activeVersion.title}"${
+            c.activeVersion.timelineLabel ? ` (${c.activeVersion.timelineLabel})` : ''
+          }: ...${snippet}`;
+        })
+        .join('\n')}`
+    );
+  }
+
+  parts.push(
+    `CAPÍTULO ANTERIOR PARA CONTINUIDADE IMEDIATA:\n--- Capítulo ${lastChapter.chapterNumber}${
+      lastChapter.activeVersion.povCharacterName
+        ? ` [POV: ${lastChapter.activeVersion.povCharacterName}]`
+        : ''
+    }: ${lastChapter.activeVersion.title} ---\n${lastChapter.activeVersion.content.slice(-1900)}`
+  );
+
+  return parts.join('\n\n');
 }
 
 function parseJsonResponse<T>(raw: string): T {
@@ -529,7 +785,7 @@ export async function generateNextChapter(
   userId: string,
   storyId: string,
   input: GenerateChapterInput,
-  options?: { existingJobId?: string }
+  options?: ChapterGenerationCallbacks
 ): Promise<{
   chapter: Chapter;
   tokensUsed: number;
@@ -550,14 +806,39 @@ export async function generateNextChapter(
     }
   }
 
-  const nextChapterNumber = detail.chapters.length + 1;
-  const recentChapters = detail.chapters.slice(-2);
+  const mode: ChapterGenerationMode = input.generationMode === 'quick_scene' ? 'quick_scene' : 'full_chapter';
+  const startedAt = Date.now();
 
-  // Calcula o plano flexível de POV (escolha manual da usuária ou escolha livre inteligente da IA)
+  // Em modo 'quick_scene' com capítulo existente, anexamos o flashback/sonho/cena rápida ao capítulo alvo como nova versão
+  const targetQuickChapter =
+    mode === 'quick_scene' && detail.chapters.length > 0
+      ? (input.targetChapterId
+          ? detail.chapters.find((c) => c.id === input.targetChapterId)
+          : undefined) || detail.chapters[detail.chapters.length - 1]
+      : null;
+
+  const nextChapterNumber = targetQuickChapter
+    ? targetQuickChapter.chapterNumber
+    : detail.chapters.length + 1;
+
+  // Calcula o plano flexível de POV (em quick_scene anexado, preserva o POV do capítulo atual a menos que a usuária escolha outro)
+  const effectivePreferredPov: ChapterPovChoice | undefined =
+    targetQuickChapter && (!input.preferredPovRole || input.preferredPovRole === 'auto')
+      ? getStoredChapterPovRole(targetQuickChapter) || 'auto'
+      : input.preferredPovRole;
+
   const povPlan = computeNextPovPlan(detail, detail.chapters, detail.characters, {
-    preferredPovRole: input.preferredPovRole,
-    extraPovCharacterName: input.extraPovCharacterName,
-    extraPovPerson: input.extraPovPerson,
+    preferredPovRole: effectivePreferredPov,
+    extraPovCharacterName:
+      input.extraPovCharacterName ||
+      (targetQuickChapter && effectivePreferredPov === 'extra'
+        ? targetQuickChapter.activeVersion.povCharacterName
+        : undefined),
+    extraPovPerson:
+      input.extraPovPerson ||
+      (targetQuickChapter && effectivePreferredPov === 'extra'
+        ? targetQuickChapter.activeVersion.povPerson
+        : undefined),
   });
   const chapterPovHistory = buildChapterPovHistory(detail.chapters);
 
@@ -589,10 +870,10 @@ export async function generateNextChapter(
 
   const povDirective =
     povPlan.effectiveRole === 'protagonista_ela'
-      ? `POV ESCOLHIDO PARA ESTE CAPÍTULO: PROTAGONISTA (ELA) — ${povPlan.characterName}.
+      ? `POV ESCOLHIDO PARA ESTE TRECHO: PROTAGONISTA (ELA) — ${povPlan.characterName}.
 - NARRAÇÃO EM PRIMEIRA PESSOA ("eu")! Mostre os pensamentos, sensações, percepções, emoções e reações íntimas dela.`
       : povPlan.effectiveRole === 'protagonista_ele'
-        ? `POV ESCOLHIDO PARA ESTE CAPÍTULO: PROTAGONISTA (ELE) — ${povPlan.characterName}.
+        ? `POV ESCOLHIDO PARA ESTE TRECHO: PROTAGONISTA (ELE) — ${povPlan.characterName}.
 - NARRAÇÃO EM ${malePovStyleText} conforme a configuração de POV da história.`
         : povPlan.effectiveRole === 'extra'
           ? `CAPÍTULO EXTRA (PERSONAGEM SECUNDÁRIO — COMPLEMENTAR): POV de ${povPlan.characterName}${
@@ -613,17 +894,16 @@ export async function generateNextChapter(
                       : povPlan.maleProtagonistName
                   } ainda não narrou nenhum capítulo).`
                 : ''
-            }
-- Informe no JSON o campo "povRole" como "protagonista_ela" ou "protagonista_ele" conforme quem você escolheu narrar.`;
+            }`;
 
   const narratorLabelForMirror =
     povPlan.effectiveRole === 'auto' ? 'o personagem escolhido' : povPlan.characterName;
 
   const mirroredSceneGuidance =
-    recentChapters.length > 0
+    mode === 'full_chapter' && detail.chapters.length > 0
       ? input.revisitPreviousScene
-        ? `SOLICITAÇÃO DE OUTRA PERSPECTIVA DO MESMO ACONTECIMENTO: A usuária pediu explicitamente para mostrar o acontecimento marcante do capítulo anterior pelo olhar de ${narratorLabelForMirror}. NÃO contradiga fatos nem diálogos que já ocorreram e NÃO copie o texto anterior — revele o que este personagem percebeu, pensou e sentiu com detalhes inéditos e coerência absoluta, e marque "revisitsPreviousScene": true.`
-        : `LIBERDADE PARA MOSTRAR O MESMO ACONTECIMENTO POR OUTRO OLHAR: Se o capítulo anterior teve um acontecimento marcante (ex.: discussão, queda, descoberta, reencontro) que ganhe nova profundidade visto pela perspectiva de outro personagem, você pode revisitar esse momento trazendo percepções e sentimentos inéditos sem alterar nem contradizer o que aconteceu (marque "revisitsPreviousScene": true). Se a história fluir melhor seguindo em frente, avance normalmente (marque "revisitsPreviousScene": false). Nunca repita cenas por obrigação.`
+        ? `SOLICITAÇÃO DE OUTRA PERSPECTIVA DO MESMO ACONTECIMENTO: A usuária pediu explicitamente para mostrar o acontecimento marcante do capítulo anterior pelo olhar de ${narratorLabelForMirror}. NÃO contradiga fatos nem diálogos que já ocorreram e NÃO copie o texto anterior — revele o que este personagem percebeu, pensou e sentiu com detalhes inéditos e coerência absoluta, e informe revisits:true na linha ===POV===.`
+        : `LIBERDADE PARA MOSTRAR O MESMO ACONTECIMENTO POR OUTRO OLHAR: Se o capítulo anterior teve um acontecimento marcante que ganhe nova profundidade visto pela perspectiva de outro personagem, você pode revisitar esse momento trazendo percepções e sentimentos inéditos sem contradizer o que aconteceu (informe revisits:true). Caso contrário, avance normalmente (revisits:false).`
       : '';
 
   const userBriefingMemories = detail.memories
@@ -643,7 +923,40 @@ export async function generateNextChapter(
           .join('\n')
       : '- Use exatamente os nomes mencionados na premissa da usuária.';
 
-  const userPrompt = `Escreva o CAPÍTULO ${nextChapterNumber} de "${detail.title}".
+  const povHeaderExample =
+    povPlan.effectiveRole === 'auto'
+      ? `protagonista_ela | ${povPlan.femaleProtagonistName} | revisits:false`
+      : `${povPlan.effectiveRole} | ${povPlan.characterName} | revisits:${Boolean(input.revisitPreviousScene)}`;
+
+  const userPrompt =
+    mode === 'quick_scene' && targetQuickChapter
+      ? `Escreva uma CENA COMPLEMENTAR RÁPIDA (flashback, sonho, lembrança, diálogo ou continuação focada) para dar sequência imediata ao final do Capítulo ${targetQuickChapter.chapterNumber} ("${targetQuickChapter.activeVersion.title}") de "${detail.title}".
+
+=== PONTO DE VISTA ===
+${povDirective}
+
+=== FINAL ATUAL DO CAPÍTULO ${targetQuickChapter.chapterNumber} (CONTINUE A PARTIR DAQUI SEM REPETIR O TEXTO ANTERIOR) ===
+${targetQuickChapter.activeVersion.content.slice(-1500)}
+
+=== PEDIDO ESPECÍFICO DA USUÁRIA ===
+${directionGuidance}
+${input.selectedChoiceText ? `ESCOLHA DA USUÁRIA: "${input.selectedChoiceText}"` : ''}
+
+INSTRUÇÕES DESTA CENA RÁPIDA:
+- Escreva diretamente a nova cena literária (aprox. 350 a 750 palavras), com a mesma qualidade poética, emocional e profundidade psicológica do romance, sem resumir e sem apressar os sentimentos.
+- Comece exatamente de onde o capítulo parou — NÃO repita parágrafos já escritos.
+- Se a usuária pediu flashbacks ou sonhos ligados a acontecimentos anteriores da história, use fielmente os fatos do Caderno da História e do capítulo anterior.
+
+FORMATO EXATO DE RESPOSTA (SIGA ESTES MARCADORES PARA STREAMING IMEDIATO):
+===TITULO===
+${targetQuickChapter.activeVersion.title}
+===POV===
+${povHeaderExample}
+===TEXTO===
+(Escreva aqui diretamente a cena literária em português do Brasil, em parágrafos normais separados por linha em branco, sem comentários de IA)
+===METADADOS===
+{"timelineLabel":"${targetQuickChapter.activeVersion.timelineLabel || detail.currentStoryDate}","memoryUpdates":[{"layer":"criacao_original","category":"acontecimento","title":"Resumo curto do fato novo (se houver)","content":"Detalhe factual","importance":"media"}],"characterStateUpdates":[]}`
+      : `Escreva o CAPÍTULO ${nextChapterNumber} de "${detail.title}".
 
 === PONTO DE VISTA DESTE CAPÍTULO ===
 ${povDirective}
@@ -657,18 +970,7 @@ NUNCA invente uma história diferente, NUNCA troque os nomes dos personagens e N
 ${exactCharactersList}
 ${userBriefingMemories ? `- Detalhes exatos pedidos pela usuária:\n${userBriefingMemories}` : ''}
 
-${
-  recentChapters.length > 0
-    ? `ÚLTIMO(S) CAPÍTULO(S) ATIVO(S) PARA CONTINUIDADE IMEDIATA:\n${recentChapters
-        .map(
-          (c) =>
-            `--- Capítulo ${c.chapterNumber}${
-              c.activeVersion.povCharacterName ? ` [POV: ${c.activeVersion.povCharacterName}]` : ''
-            }: ${c.activeVersion.title} ---\n${c.activeVersion.content.slice(-2400)}`
-        )
-        .join('\n\n')}`
-    : 'Este é o primeiro capítulo da história. Estabeleça atmosfera, voz narrativa, mundo vivo e a dinâmica inicial sem pressa, seguindo 100% a premissa e os personagens acima.'
-}
+${buildSmartRecentChaptersContext(detail.chapters)}
 
 ${input.selectedChoiceText ? `ESCOLHA DA USUÁRIA NO FINAL DO CAPÍTULO ANTERIOR: "${input.selectedChoiceText}"` : ''}
 ${directionGuidance}
@@ -678,76 +980,56 @@ ${
     : ''
 }
 
-REQUISITOS DE SAÍDA (RETORNE APENAS UM JSON VÁLIDO):
-{
-  "title": "Título literário do capítulo (sem repetir 'Capítulo X')",
-  "povRole": "${povPlan.effectiveRole === 'auto' ? 'protagonista_ela ou protagonista_ele' : povPlan.effectiveRole}",
-  "povCharacterName": "Nome exato do personagem que narra este capítulo",
-  "revisitsPreviousScene": false,
-  "content": "Texto literário completo e longo do capítulo, em português do Brasil, separado por parágrafos com \\n\\n. Sem comentários de IA, sem perguntas no meio do texto, sem alternativas no texto.",
-  "timelineLabel": "Data ou marco temporal atual ao final deste capítulo",
-  "elapsedSincePrevious": "Tempo decorrido desde o capítulo anterior (ex: 'mesmo dia, à noite', 'mesmo momento em outra perspectiva', '3 dias depois')",
-  "relationshipTimelineUpdate": "Estado atualizado do relacionamento principal",
-  "choicePrompt": {
-    "question": "Pergunta pontual apenas se houver um momento natural de decisão (ou null se o capítulo fluir melhor sem interrupção)",
-    "options": [
-      { "key": "A", "label": "Opção A coerente com o personagem", "tone": "suave" },
-      { "key": "B", "label": "Opção B coerente", "tone": "reservado" },
-      { "key": "C", "label": "Opção C coerente", "tone": "ousado" }
-    ]
-  },
-  "extraPovSuggestion": null,
-  "illustrationSuggestion": ${
-    detail.illustrationsEnabled
-      ? `{
-    "type": "cena_romantica | primeiro_beijo | reencontro | descoberta | momento_dramatico | cena_importante (use null se este capítulo não tiver uma cena visual marcante — não interrompa todo capítulo)",
-    "title": "Título curto da ilustração sugerida",
-    "sceneSummary": "Descrição visual rica da cena no estilo 2D semi-realista editorial",
-    "characterNames": ["Nome dos personagens presentes na cena"]
-  }`
-      : 'null'
-  },
-  "memoryUpdates": [
-    {
-      "layer": "criacao_original",
-      "category": "acontecimento | segredo | revelacao | conflito | relacionamento | decisao_usuaria | estado_atual",
-      "title": "Resumo curto do fato estabelecido",
-      "content": "Detalhe factual para a memória contínua desta história",
-      "importance": "alta | media | baixa"
-    }
-  ],
-  "timelineEvent": {
-    "storyDateLabel": "Data/marco na história",
-    "timeOfDay": "manhã / tarde / noite",
-    "elapsedSincePrevious": "intervalo",
-    "title": "Marco do capítulo",
-    "description": "O que aconteceu cronologicamente"
-  },
-  "characterStateUpdates": [
-    { "name": "Nome do personagem", "currentState": "Estado emocional/situacional ao final do capítulo" }
-  ],
-  "subplotUpdates": [
-    {
-      "dimension": "vida_amorosa | amizades | familia | profissao | estudos | hobbies | objetivos | problemas_pessoais | rotina",
-      "title": "Nome da linha narrativa",
-      "involvedCharacters": ["Nomes"],
-      "status": "ativa",
-      "summary": "Situação atual desta dimensão da vida"
-    }
-  ]
-}
-Obs. sobre "extraPovSuggestion": retorne null na maioria dos capítulos; somente se o olhar de uma melhor amiga, irmão, familiar, antagonista ou personagem secundário realmente acrescentar algo especial agora, retorne { "characterName": "Nome", "roleDescription": "Melhor amiga / Irmão / Antagonista / Familiar", "reason": "Por que esse olhar enriqueceria a trama agora", "suggestedScene": "Cena sugerida" }.`;
+FORMATO EXATO DE RESPOSTA (OBRIGATÓRIO — PROSA PRIMEIRO PARA LEITURA EM TEMPO REAL):
+===TITULO===
+Título literário do capítulo (sem repetir "Capítulo ${nextChapterNumber}")
+===POV===
+${povHeaderExample}
+===TEXTO===
+(Escreva aqui o capítulo literário completo, longo e bem desenvolvido em português do Brasil, com parágrafos editoriais normais separados por uma linha em branco. Sem comentários de IA, sem perguntas e sem alternativas no meio da narrativa.)
+===METADADOS===
+{"timelineLabel":"Data ou marco temporal ao final","elapsedSincePrevious":"Tempo decorrido desde o anterior","relationshipTimelineUpdate":"Estado atualizado do relacionamento principal","choicePrompt":null,"extraPovSuggestion":null,"illustrationSuggestion":${
+          detail.illustrationsEnabled
+            ? 'null'
+            : 'null'
+        },"memoryUpdates":[{"layer":"criacao_original","category":"acontecimento","title":"Fato estabelecido","content":"Detalhe factual para continuidade","importance":"media"}],"timelineEvent":{"storyDateLabel":"Data/marco","timeOfDay":"manhã/tarde/noite","elapsedSincePrevious":"intervalo","title":"Marco do capítulo","description":"Resumo cronológico"},"characterStateUpdates":[{"name":"Nome","currentState":"Estado ao final"}],"subplotUpdates":[]}
+
+Notas breves para ===METADADOS=== (JSON em uma linha ou compacto após terminar a prosa):
+- "choicePrompt": use null na maioria dos capítulos; somente em momentos naturais de decisão inclua {"question":"...","options":[{"key":"A","label":"...","tone":"suave"},{"key":"B","label":"...","tone":"reservado"},{"key":"C","label":"...","tone":"ousado"}]}.
+- "extraPovSuggestion": use null na maioria dos capítulos; somente quando o olhar de um amigo/irmão/familiar/antagonista realmente enriquecer a trama, inclua {"characterName":"...","roleDescription":"...","reason":"...","suggestedScene":"..."}.${
+          detail.illustrationsEnabled
+            ? '\n- "illustrationSuggestion": use null se não houver cena visual marcante; quando houver (cena romântica, primeiro beijo, reencontro, descoberta, momento dramático), inclua {"type":"cena_importante","title":"...","sceneSummary":"Descrição visual 2D semi-realista","characterNames":["..."]}.'
+            : ''
+        }`;
 
   const jobId =
     options?.existingJobId ||
     db.createGenerationJob(
       userId,
       storyId,
-      `generate_chapter_${nextChapterNumber}`,
+      mode === 'quick_scene' ? `quick_scene_${nextChapterNumber}` : `generate_chapter_${nextChapterNumber}`,
       input.userDirection || input.selectedChoiceText || `Capítulo ${nextChapterNumber}`,
-      null,
+      targetQuickChapter?.id ?? null,
       { status: 'running', storyTitle: detail.title }
     ).id;
+
+  const emitProgress = (payload: GenerationProgressPayload) => {
+    options?.onProgress?.({
+      ...payload,
+      mode,
+      elapsedMs: Date.now() - startedAt,
+    });
+  };
+
+  emitProgress({
+    stage: 'preparing',
+    stageLabel:
+      mode === 'quick_scene'
+        ? 'Conectando para escrever sua cena rápida...'
+        : 'Preparando contexto e abrindo a cena...',
+    partialText: '',
+    wordCount: 0,
+  });
 
   try {
     const aiResp = await invokeAIProvider(
@@ -756,16 +1038,46 @@ Obs. sobre "extraPovSuggestion": retorne null na maioria dos capítulos; somente
       {
         systemPrompt,
         userPrompt,
-        temperature: 0.88,
-        maxTokens: 5500,
-        expectJson: true,
+        temperature: mode === 'quick_scene' ? 0.85 : 0.88,
+        maxTokens: mode === 'quick_scene' ? 2800 : 6500,
+        expectJson: false,
+        firstByteTimeoutMs: mode === 'quick_scene' ? 18_000 : 22_000,
+        onStatus: (statusMessage) => {
+          emitProgress({
+            stage: 'preparing',
+            stageLabel: statusMessage,
+            partialText: '',
+            wordCount: 0,
+          });
+        },
+        onTextChunk: (_delta, accumulated) => {
+          const live = extractLiveProseFromStream(accumulated);
+          emitProgress({
+            stage: live.stage,
+            stageLabel:
+              live.stage === 'saving'
+                ? 'Finalizando continuidade e salvando no Caderno...'
+                : live.stage === 'writing'
+                  ? mode === 'quick_scene'
+                    ? 'Escrevendo cena ao vivo...'
+                    : 'Escrevendo capítulo ao vivo...'
+                  : 'Definindo título e abrindo a narrativa...',
+            partialTitle: live.partialTitle,
+            partialText: live.partialText,
+            wordCount: live.wordCount,
+          });
+        },
       },
-      { storyId, operation: 'generate_chapter' }
+      { storyId, operation: mode === 'quick_scene' ? 'quick_scene' : 'generate_chapter' }
     );
 
-    const parsed = parseJsonResponse<GeneratedChapterPayload>(aiResp.text);
-    if (!parsed.content || parsed.content.trim().length < 50) {
-      throw new Error('O capítulo gerado veio incompleto. Tente novamente.');
+    const fallbackTitle = targetQuickChapter
+      ? targetQuickChapter.activeVersion.title
+      : `Capítulo ${nextChapterNumber}`;
+    const parsed = parseStreamedChapterResponse(aiResp.text, fallbackTitle);
+
+    if (!parsed.content || parsed.content.trim().length < 40) {
+      throw new Error('O texto gerado veio incompleto. Toque em Tentar novamente.');
     }
 
     const safety = auditContentSafety(parsed.content, contentLimits);
@@ -778,6 +1090,15 @@ Obs. sobre "extraPovSuggestion": retorne null na maioria dos capítulos; somente
         `O conteúdo gerado foi bloqueado pelos Limites de Conteúdo: ${safety.violations.join(' ')}`
       );
     }
+
+    emitProgress({
+      stage: 'saving',
+      stageLabel: 'Salvando capítulo e atualizando o Caderno da História...',
+      partialTitle: parsed.title || fallbackTitle,
+      partialText: parsed.content.trim(),
+      wordCount: countWordsQuick(parsed.content),
+      model: aiResp.model,
+    });
 
     const choicePrompt: InteractiveChoicePrompt | null =
       parsed.choicePrompt &&
@@ -820,9 +1141,6 @@ Obs. sobre "extraPovSuggestion": retorne null na maioria dos capítulos; somente
           }
         : null;
 
-    // Resolve o papel efetivo salvo no capítulo:
-    // - Se a usuária escolheu manualmente, respeita integralmente a escolha dela.
-    // - Se estava em modo 'auto', usa a escolha da IA ('protagonista_ela' ou 'protagonista_ele').
     let finalPovRole: ChapterPovRole;
     if (povPlan.effectiveRole === 'auto') {
       finalPovRole =
@@ -849,21 +1167,49 @@ Obs. sobre "extraPovSuggestion": retorne null na maioria dos capítulos; somente
             ? povPlan.femaleProtagonistName
             : povPlan.maleProtagonistName);
 
-    const chapter = db.createChapter(userId, storyId, {
-      title: parsed.title || `Capítulo ${nextChapterNumber}`,
-      content: parsed.content.trim(),
-      status: 'rascunho',
-      directionKind: input.directionKind,
-      choicePrompt,
-      illustrationSuggestion,
-      timelineLabel: parsed.timelineLabel || detail.currentStoryDate,
-      povRole: finalPovRole,
-      povCharacterName: resolvedPovName,
-      povPerson: finalPovPerson,
-      isExtraPov: finalPovRole === 'extra',
-      revisitsPreviousScene: Boolean(input.revisitPreviousScene || parsed.revisitsPreviousScene),
-      extraPovSuggestion,
-    });
+    let chapter: Chapter;
+    if (targetQuickChapter) {
+      // Modo Cena Rápida: anexa a nova cena/flashback/sonho ao capítulo atual como NOVA VERSÃO,
+      // preservando integralmente a versão anterior e todas as memórias anteriores!
+      const mergedContent = `${targetQuickChapter.activeVersion.content.trim()}\n\n${parsed.content.trim()}`;
+      chapter = db.addChapterVersion(userId, storyId, targetQuickChapter.id, {
+        title: targetQuickChapter.activeVersion.title,
+        content: mergedContent,
+        status: targetQuickChapter.activeVersion.status,
+        rewriteInstruction: input.userDirection
+          ? `Cena rápida adicionada: ${input.userDirection.slice(0, 140)}`
+          : 'Cena complementar adicionada',
+        directionKind: input.directionKind || 'direcao',
+        choicePrompt: choicePrompt ?? targetQuickChapter.activeVersion.choicePrompt,
+        illustrationSuggestion:
+          illustrationSuggestion ?? targetQuickChapter.activeVersion.illustrationSuggestion,
+        timelineLabel: parsed.timelineLabel || targetQuickChapter.activeVersion.timelineLabel,
+        povRole: targetQuickChapter.activeVersion.povRole ?? finalPovRole,
+        povCharacterName: targetQuickChapter.activeVersion.povCharacterName || resolvedPovName,
+        povPerson: targetQuickChapter.activeVersion.povPerson ?? finalPovPerson,
+        isExtraPov: Boolean(targetQuickChapter.activeVersion.isExtraPov),
+        revisitsPreviousScene: Boolean(targetQuickChapter.activeVersion.revisitsPreviousScene),
+        extraPovSuggestion:
+          extraPovSuggestion ?? targetQuickChapter.activeVersion.extraPovSuggestion,
+        preservePreviousMemories: true,
+      });
+    } else {
+      chapter = db.createChapter(userId, storyId, {
+        title: parsed.title || `Capítulo ${nextChapterNumber}`,
+        content: parsed.content.trim(),
+        status: 'rascunho',
+        directionKind: input.directionKind,
+        choicePrompt,
+        illustrationSuggestion,
+        timelineLabel: parsed.timelineLabel || detail.currentStoryDate,
+        povRole: finalPovRole,
+        povCharacterName: resolvedPovName,
+        povPerson: finalPovPerson,
+        isExtraPov: finalPovRole === 'extra',
+        revisitsPreviousScene: Boolean(input.revisitPreviousScene || parsed.revisitsPreviousScene),
+        extraPovSuggestion,
+      });
+    }
 
     const memoryAddedCount = applyStructuredMemoryUpdates(
       db,
@@ -906,7 +1252,8 @@ export async function rewriteExistingChapter(
   input: {
     instruction: string;
     directionKind?: DirectionKind;
-  }
+  },
+  options?: ChapterGenerationCallbacks
 ): Promise<{
   chapter: Chapter;
   tokensUsed: number;
@@ -924,6 +1271,8 @@ export async function rewriteExistingChapter(
   if (!safetyInput.safe) {
     throw new Error(safetyInput.violations.join(' '));
   }
+
+  const startedAt = Date.now();
 
   // Preserva integralmente o POV já salvo neste capítulo (sem inventar POV retroativo para capítulos antigos)
   const targetPovRole: ChapterPovRole | undefined =
@@ -972,7 +1321,7 @@ INSTRUÇÃO DA USUÁRIA (${input.directionKind || 'correcao'}):
 
 ${
   previousChapter
-    ? `CAPÍTULO ANTERIOR PARA CONTINUIDADE:\n${previousChapter.activeVersion.content.slice(-1800)}`
+    ? `CAPÍTULO ANTERIOR PARA CONTINUIDADE:\n${previousChapter.activeVersion.content.slice(-1500)}`
     : ''
 }
 
@@ -982,28 +1331,45 @@ ${targetChapter.activeVersion.content}
 IMPORTANTE:
 - Preserve tudo o que funcionou e aplique fielmente a alteração pedida.
 - Não mantenha acontecimentos da versão anterior que contradigam a nova versão.
-- Retorne APENAS JSON válido no mesmo formato estruturado:
-{
-  "title": "Título atualizado do capítulo",
-  "povCharacterName": "${targetPovCharacterName || ''}",
-  "revisitsPreviousScene": ${Boolean(targetChapter.activeVersion.revisitsPreviousScene)},
-  "content": "Texto literário completo da nova versão do capítulo",
-  "timelineLabel": "Data/marco atualizado",
-  "choicePrompt": null,
-  "illustrationSuggestion": null,
-  "memoryUpdates": [],
-  "timelineEvent": null,
-  "characterStateUpdates": [],
-  "subplotUpdates": []
-}`;
 
-  const job = db.createGenerationJob(
-    userId,
-    storyId,
-    `rewrite_chapter_${targetChapter.chapterNumber}`,
-    input.instruction,
-    chapterId
-  );
+FORMATO EXATO DE RESPOSTA (PROSA PRIMEIRO PARA STREAMING EM TEMPO REAL):
+===TITULO===
+${targetChapter.activeVersion.title}
+===POV===
+${targetPovRole || 'protagonista_ela'} | ${targetPovCharacterName || ''} | revisits:${Boolean(
+    targetChapter.activeVersion.revisitsPreviousScene
+  )}
+===TEXTO===
+(Escreva aqui o texto literário completo da nova versão do capítulo, sem comentários de IA)
+===METADADOS===
+{"timelineLabel":"${targetChapter.activeVersion.timelineLabel || detail.currentStoryDate}","choicePrompt":null,"memoryUpdates":[],"timelineEvent":null,"characterStateUpdates":[],"subplotUpdates":[]}`;
+
+  const jobId =
+    options?.existingJobId ||
+    db.createGenerationJob(
+      userId,
+      storyId,
+      `rewrite_chapter_${targetChapter.chapterNumber}`,
+      input.instruction,
+      chapterId,
+      { status: 'running', storyTitle: detail.title }
+    ).id;
+
+  const emitProgress = (payload: GenerationProgressPayload) => {
+    options?.onProgress?.({
+      ...payload,
+      mode: 'rewrite',
+      elapsedMs: Date.now() - startedAt,
+    });
+  };
+
+  emitProgress({
+    stage: 'preparing',
+    stageLabel: 'Preparando nova versão do capítulo...',
+    partialTitle: targetChapter.activeVersion.title,
+    partialText: '',
+    wordCount: 0,
+  });
 
   try {
     const aiResp = await invokeAIProvider(
@@ -1013,13 +1379,37 @@ IMPORTANTE:
         systemPrompt,
         userPrompt,
         temperature: 0.82,
-        maxTokens: 5500,
-        expectJson: true,
+        maxTokens: 6500,
+        expectJson: false,
+        onStatus: (statusMessage) => {
+          emitProgress({
+            stage: 'preparing',
+            stageLabel: statusMessage,
+            partialTitle: targetChapter.activeVersion.title,
+            partialText: '',
+            wordCount: 0,
+          });
+        },
+        onTextChunk: (_delta, accumulated) => {
+          const live = extractLiveProseFromStream(accumulated);
+          emitProgress({
+            stage: live.stage,
+            stageLabel:
+              live.stage === 'saving'
+                ? 'Salvando nova versão e atualizando continuidade...'
+                : live.stage === 'writing'
+                  ? 'Reescrevendo capítulo ao vivo...'
+                  : 'Abrindo nova versão...',
+            partialTitle: live.partialTitle || targetChapter.activeVersion.title,
+            partialText: live.partialText,
+            wordCount: live.wordCount,
+          });
+        },
       },
       { storyId, operation: 'rewrite_chapter' }
     );
 
-    const parsed = parseJsonResponse<GeneratedChapterPayload>(aiResp.text);
+    const parsed = parseStreamedChapterResponse(aiResp.text, targetChapter.activeVersion.title);
     const safetyOut = auditContentSafety(parsed.content || '', contentLimits);
     if (!safetyOut.safe) {
       throw new Error(safetyOut.violations.join(' '));
@@ -1057,7 +1447,12 @@ IMPORTANTE:
       parsed
     );
 
-    db.updateGenerationJob(userId, job.id, { status: 'completed' });
+    db.updateGenerationJob(userId, jobId, {
+      status: 'completed',
+      chapterId: updatedChapter.id,
+      resultChapterId: updatedChapter.id,
+      resultChapterNumber: updatedChapter.chapterNumber,
+    });
 
     return {
       chapter: updatedChapter,
@@ -1066,8 +1461,8 @@ IMPORTANTE:
       model: aiResp.model,
     };
   } catch (err) {
-    db.updateGenerationJob(userId, job.id, {
-      status: 'interrupted',
+    db.updateGenerationJob(userId, jobId, {
+      status: 'failed',
       errorMessage: err instanceof Error ? err.message : 'Erro desconhecido na reescrita.',
     });
     throw err;

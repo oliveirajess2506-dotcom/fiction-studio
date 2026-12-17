@@ -17,7 +17,11 @@ import {
 } from '../services/narrative/engine.js';
 import {
   enqueueChapterGenerationJob,
+  enqueueChapterRewriteJob,
+  getLiveGenerationJobEvent,
+  parseJobPartialProgress,
   retryChapterGenerationJob,
+  subscribeToGenerationJob,
 } from '../services/narrative/backgroundJobs.js';
 import { researchPublicFigure } from '../services/research/publicFigure.js';
 import {
@@ -415,6 +419,8 @@ export function createApiRouter(db: FictionDatabase): express.Router {
     extraPovRoleDescription: z.string().optional(),
     extraPovPerson: z.enum(['primeira_pessoa', 'terceira_pessoa_limitada']).optional(),
     revisitPreviousScene: z.boolean().optional(),
+    generationMode: z.enum(['full_chapter', 'quick_scene']).optional(),
+    targetChapterId: z.string().optional(),
     idempotencyKey: z.string().optional(),
   });
 
@@ -480,6 +486,69 @@ export function createApiRouter(db: FictionDatabase): express.Router {
     }
   });
 
+  router.get('/generation-jobs/:jobId/stream', (req: AuthenticatedRequest, res) => {
+    const jobId = String(req.params.jobId);
+    const job = db.getGenerationJob(req.user!.id, jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Geração não encontrada.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: unknown) => {
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        // Cliente desconectou
+      }
+    };
+
+    const liveEvent = getLiveGenerationJobEvent(jobId) || {
+      jobId: job.id,
+      storyId: job.storyId,
+      status: job.status,
+      chapterId: job.chapterId,
+      resultChapterId: job.resultChapterId,
+      resultChapterNumber: job.resultChapterNumber,
+      errorMessage: job.errorMessage,
+      progress: parseJobPartialProgress(job),
+    };
+
+    sendEvent(liveEvent);
+
+    if (liveEvent.status === 'completed' || liveEvent.status === 'failed') {
+      res.end();
+      return;
+    }
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        // Ignora
+      }
+    }, 15_000);
+
+    const unsubscribe = subscribeToGenerationJob(jobId, (ev) => {
+      sendEvent(ev);
+      if (ev.status === 'completed' || ev.status === 'failed') {
+        clearInterval(heartbeat);
+        unsubscribe();
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
   router.post('/generation-jobs/:jobId/retry', (req: AuthenticatedRequest, res) => {
     try {
       const result = retryChapterGenerationJob(db, req.user!.id, String(req.params.jobId));
@@ -504,6 +573,26 @@ export function createApiRouter(db: FictionDatabase): express.Router {
         body
       );
       res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/stories/:id/chapters/:chapterId/rewrite-async', (req: AuthenticatedRequest, res) => {
+    try {
+      const schema = z.object({
+        instruction: z.string().min(3, 'Descreva o que deseja alterar na reescrita.'),
+        directionKind: z.enum(['direcao', 'acontecimento', 'correcao']).optional(),
+      });
+      const body = schema.parse(req.body);
+      const result = enqueueChapterRewriteJob(
+        db,
+        req.user!.id,
+        String(req.params.id),
+        String(req.params.chapterId),
+        body
+      );
+      res.status(result.alreadyExisted ? 200 : 202).json(result);
     } catch (err) {
       handleRouteError(res, err);
     }

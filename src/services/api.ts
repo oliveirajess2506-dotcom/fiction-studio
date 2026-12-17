@@ -187,6 +187,8 @@ export const api = {
       extraPovRoleDescription?: string;
       extraPovPerson?: 'primeira_pessoa' | 'terceira_pessoa_limitada';
       revisitPreviousScene?: boolean;
+      generationMode?: 'full_chapter' | 'quick_scene';
+      targetChapterId?: string;
     }
   ) =>
     request<{ chapter: Chapter; tokensUsed: number; provider: string; model: string }>(
@@ -206,6 +208,8 @@ export const api = {
       extraPovRoleDescription?: string;
       extraPovPerson?: 'primeira_pessoa' | 'terceira_pessoa_limitada';
       revisitPreviousScene?: boolean;
+      generationMode?: 'full_chapter' | 'quick_scene';
+      targetChapterId?: string;
       idempotencyKey?: string;
     }
   ) =>
@@ -213,6 +217,17 @@ export const api = {
       `/api/stories/${storyId}/chapters/generate-async`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
+  enqueueChapterRewrite: (
+    storyId: string,
+    chapterId: string,
+    payload: { instruction: string; directionKind?: DirectionKind }
+  ) =>
+    request<{ job: GenerationJob; alreadyExisted: boolean }>(
+      `/api/stories/${storyId}/chapters/${chapterId}/rewrite-async`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  getGenerationJobStreamUrl: (jobId: string) =>
+    `/api/generation-jobs/${encodeURIComponent(jobId)}/stream`,
   getStoryGenerationJobs: (storyId: string) =>
     request<{
       activeJob: GenerationJob | null;

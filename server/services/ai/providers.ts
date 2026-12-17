@@ -27,6 +27,16 @@ export interface AICompletionRequest {
   expectJson?: boolean;
   providerOverride?: AIProviderType;
   modelOverride?: string;
+  /** Callback de streaming progressivo em tempo real */
+  onTextChunk?: (delta: string, accumulated: string) => void;
+  /** Callback de status (ex.: fallback automático ou troca de modelo) */
+  onStatus?: (message: string) => void;
+  /** Tempo máximo (ms) aguardando o primeiro byte da IA antes de falhar/fazer fallback */
+  firstByteTimeoutMs?: number;
+  /** Tempo máximo (ms) de silêncio entre pacotes durante o streaming */
+  idleTimeoutMs?: number;
+  /** Tempo total máximo (ms) da chamada */
+  totalTimeoutMs?: number;
 }
 
 export interface AICompletionResponse {
@@ -300,7 +310,11 @@ export async function invokeAIProvider(
   }
 }
 
-const GEMINI_OVERLOAD_FALLBACKS = ['gemini-2.5-flash', 'gemini-3.8-flash-lite', 'gemini-2.5-flash-lite'];
+const GEMINI_OVERLOAD_FALLBACKS = ['gemini-2.5-flash', 'gemini-3.8-flash-lite'];
+
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 22_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 18_000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 115_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -315,6 +329,9 @@ function formatFriendlyGeminiError(status: number, rawBody: string): string {
     detail = rawBody.slice(0, 200);
   }
 
+  if (status === 408 || /timeout|aborted|demorou/i.test(detail)) {
+    return 'O servidor de IA demorou mais do que o normal para responder. Toque em Tentar novamente — o sistema escolherá automaticamente a rota mais rápida.';
+  }
   if (status === 503 || status === 502 || status === 504 || /high demand|unavailable|overloaded/i.test(detail)) {
     return 'O servidor do Google Gemini está com muita procura neste momento (pico temporário). Aguarde alguns segundos e tente novamente.';
   }
@@ -327,22 +344,152 @@ function formatFriendlyGeminiError(status: number, rawBody: string): string {
   return `O Google Gemini retornou um erro temporário (${status}): ${detail || 'tente novamente em instantes.'}`;
 }
 
+/**
+ * Helper genérico para ler streams SSE (Server-Sent Events) com timeouts independentes:
+ * - firstByteTimeoutMs: evita travamentos silenciosos de 3+ minutos esperando o servidor começar
+ * - idleTimeoutMs: detecta conexões travadas no meio da resposta
+ * - totalTimeoutMs: teto máximo absoluto da chamada
+ */
+async function fetchAndReadSSE(
+  endpoint: string,
+  init: Omit<RequestInit, 'signal'>,
+  timeouts: { firstByteMs: number; idleMs: number; totalMs: number },
+  onDataLine: (dataPayload: string) => void
+): Promise<{ ok: true } | { ok: false; status: number; errText: string; timedOut?: boolean }> {
+  const controller = new AbortController();
+  let abortReason: 'first_byte' | 'idle' | 'total' | null = null;
+  let receivedFirstChunk = false;
+
+  const totalTimer = setTimeout(() => {
+    abortReason = 'total';
+    controller.abort();
+  }, timeouts.totalMs);
+
+  let phaseTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    abortReason = 'first_byte';
+    controller.abort();
+  }, timeouts.firstByteMs);
+
+  const resetIdleTimer = () => {
+    if (phaseTimer) clearTimeout(phaseTimer);
+    phaseTimer = setTimeout(() => {
+      abortReason = 'idle';
+      controller.abort();
+    }, timeouts.idleMs);
+  };
+
+  try {
+    const res = await fetch(endpoint, { ...init, signal: controller.signal });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, status: res.status, errText };
+    }
+
+    if (!res.body) {
+      // Fallback caso o runtime retorne body como texto simples
+      const fullText = await res.text();
+      for (const line of fullText.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('data:')) {
+          const payload = trimmed.slice(5).trim();
+          if (payload && payload !== '[DONE]') onDataLine(payload);
+        }
+      }
+      return { ok: true };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let lineBuffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!receivedFirstChunk) {
+        receivedFirstChunk = true;
+      }
+      resetIdleTimer();
+
+      lineBuffer += decoder.decode(value, { stream: true });
+      const lines = lineBuffer.split(/\r?\n/);
+      lineBuffer = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith(':')) continue;
+        if (trimmed.startsWith('data:')) {
+          const payload = trimmed.slice(5).trim();
+          if (payload && payload !== '[DONE]') {
+            onDataLine(payload);
+          }
+        }
+      }
+    }
+
+    // Flush final caso a última linha não termine com \n
+    const tail = (lineBuffer + decoder.decode()).trim();
+    if (tail.startsWith('data:')) {
+      const payload = tail.slice(5).trim();
+      if (payload && payload !== '[DONE]') {
+        onDataLine(payload);
+      }
+    }
+
+    return { ok: true };
+  } catch (err) {
+    if (abortReason) {
+      const reasonMsg =
+        abortReason === 'first_byte'
+          ? 'Tempo limite excedido aguardando o início da resposta (first-byte timeout).'
+          : abortReason === 'idle'
+            ? 'A conexão com a IA parou de enviar texto no meio da escrita (idle timeout).'
+            : 'Tempo máximo de geração excedido (total timeout).';
+      return { ok: false, status: 408, errText: reasonMsg, timedOut: true };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 503, errText: msg };
+  } finally {
+    clearTimeout(totalTimer);
+    if (phaseTimer) clearTimeout(phaseTimer);
+  }
+}
+
 async function callGeminiOnce(
   apiKey: string,
   model: string,
   req: AICompletionRequest
 ): Promise<
   | { ok: true; response: AICompletionResponse }
-  | { ok: false; status: number; errText: string }
+  | { ok: false; status: number; errText: string; timedOut?: boolean; emittedChars: number }
 > {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
-  )}:generateContent`;
+  )}:streamGenerateContent?alt=sse`;
 
   const isGemini3OrNewer = /^gemini-[34]/i.test(model);
+  const isGemini25 = /^gemini-2\.5/i.test(model);
+
+  const requestedMax = req.maxTokens ?? 6000;
   const safeMaxTokens = isGemini3OrNewer
-    ? Math.max(req.maxTokens ?? 8192, 16384)
-    : Math.max(req.maxTokens ?? 4096, 8192);
+    ? Math.max(requestedMax + 2048, 4096)
+    : Math.max(requestedMax, 2048);
+
+  const generationConfig: Record<string, unknown> = {
+    maxOutputTokens: safeMaxTokens,
+    ...(req.expectJson ? { responseMimeType: 'application/json' } : {}),
+  };
+
+  if (isGemini3OrNewer) {
+    // Gemini 3.8 Flash exige thinkingLevel 'LOW' (rejeita 'MINIMAL' e 'thinkingBudget')
+    generationConfig.thinkingConfig = { thinkingLevel: 'LOW' };
+  } else if (isGemini25) {
+    // Gemini 2.5 Flash liga raciocínio oculto pesado por padrão — budget 0 entrega resposta em ~1-2s sem perder qualidade de prosa
+    generationConfig.temperature = req.temperature ?? 0.85;
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  } else {
+    generationConfig.temperature = req.temperature ?? 0.85;
+  }
 
   const body: Record<string, unknown> = {
     systemInstruction: {
@@ -354,46 +501,82 @@ async function callGeminiOnce(
         parts: [{ text: req.userPrompt }],
       },
     ],
-    generationConfig: {
-      ...(isGemini3OrNewer
-        ? { thinkingConfig: { thinkingLevel: 'LOW' } }
-        : { temperature: req.temperature ?? 0.85 }),
-      maxOutputTokens: safeMaxTokens,
-      ...(req.expectJson ? { responseMimeType: 'application/json' } : {}),
-    },
+    generationConfig,
   };
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey,
-    },
-    body: JSON.stringify(body),
-  });
+  let accumulated = '';
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
 
-  if (!res.ok) {
-    const errText = await res.text();
-    return { ok: false, status: res.status, errText };
+  const streamResult = await fetchAndReadSSE(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(body),
+    },
+    {
+      firstByteMs: req.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+      idleMs: req.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+      totalMs: req.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS,
+    },
+    (payload) => {
+      try {
+        const chunk = JSON.parse(payload) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            totalTokenCount?: number;
+          };
+        };
+
+        if (chunk.usageMetadata) {
+          promptTokens = chunk.usageMetadata.promptTokenCount ?? promptTokens;
+          completionTokens = chunk.usageMetadata.candidatesTokenCount ?? completionTokens;
+          totalTokens = chunk.usageMetadata.totalTokenCount ?? totalTokens;
+        }
+
+        const parts = chunk.candidates?.[0]?.content?.parts;
+        if (Array.isArray(parts)) {
+          let delta = '';
+          for (const part of parts) {
+            if (part.thought) continue;
+            if (part.text) delta += part.text;
+          }
+          if (delta) {
+            accumulated += delta;
+            req.onTextChunk?.(delta, accumulated);
+          }
+        }
+      } catch {
+        // Ignora pacotes SSE malformados isolados
+      }
+    }
+  );
+
+  if (!streamResult.ok) {
+    return {
+      ok: false,
+      status: streamResult.status,
+      errText: streamResult.errText,
+      timedOut: streamResult.timedOut,
+      emittedChars: accumulated.length,
+    };
   }
 
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    usageMetadata?: {
-      promptTokenCount?: number;
-      candidatesTokenCount?: number;
-      totalTokenCount?: number;
-    };
-  };
-
-  const text =
-    data.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || '')
-      .join('')
-      .trim() || '';
-
+  const text = accumulated.trim();
   if (!text) {
-    return { ok: false, status: 502, errText: 'A API do Gemini retornou uma resposta vazia.' };
+    return {
+      ok: false,
+      status: 502,
+      errText: 'A API do Gemini retornou uma resposta vazia.',
+      emittedChars: 0,
+    };
   }
 
   return {
@@ -402,9 +585,9 @@ async function callGeminiOnce(
       text,
       provider: 'gemini',
       model,
-      promptTokens: data.usageMetadata?.promptTokenCount ?? 0,
-      completionTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
-      totalTokens: data.usageMetadata?.totalTokenCount ?? 0,
+      promptTokens,
+      completionTokens,
+      totalTokens: totalTokens || promptTokens + completionTokens,
     },
   };
 }
@@ -413,10 +596,12 @@ async function callGemini(
   creds: ResolvedProviderCredentials,
   req: AICompletionRequest
 ): Promise<AICompletionResponse> {
-  // 1. Tenta o modelo principal (com até 2 tentativas rápidas se houver pico 503/5xx)
   let lastStatus = 500;
   let lastErrText = '';
 
+  // 1. Tenta o modelo principal (com streaming SSE e timeout de primeiro byte).
+  // Se der erro 500/502/503 rápido sem enviar texto, tenta mais 1 vez após 600ms.
+  // Se der timeout de primeiro byte (lento/travado), pula direto para o fallback rápido!
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await callGeminiOnce(creds.apiKey, creds.model, req);
     if (result.ok) return result.response;
@@ -424,24 +609,30 @@ async function callGemini(
     lastStatus = result.status;
     lastErrText = result.errText;
 
-    const isRetryable = [429, 500, 502, 503, 504].includes(result.status);
+    const isRetryable = [408, 429, 500, 502, 503, 504].includes(result.status);
     if (!isRetryable) {
       throw new Error(formatFriendlyGeminiError(result.status, result.errText));
     }
+    // Se deu timeout ou 429, não desperdiça tempo repetindo o mesmo modelo lento — vai direto ao fallback!
+    if (result.timedOut || result.status === 429) {
+      break;
+    }
     if (attempt === 0) {
-      await sleep(1600);
+      await sleep(600);
     }
   }
 
-  // 2. Se o modelo principal continuar sobrecarregado (503/429/5xx), tenta modelos reservas do Gemini
+  // 2. Fallback automático ultrarrápido para modelos reservas do Gemini
   for (const fallbackModel of GEMINI_OVERLOAD_FALLBACKS) {
     if (fallbackModel === creds.model) continue;
+    req.onStatus?.(`Alternando para rota mais rápida (${fallbackModel})...`);
     const result = await callGeminiOnce(creds.apiKey, fallbackModel, req);
     if (result.ok) {
-      console.log(`[Gemini] Fallback automático bem-sucedido usando ${fallbackModel} após erro ${lastStatus}.`);
+      console.log(
+        `[Gemini] Fallback automático bem-sucedido usando ${fallbackModel} após erro/lentidão ${lastStatus}.`
+      );
       return result.response;
     }
-    // Se um fallback não existir (404), simplesmente pula para o próximo
     if (result.status !== 404) {
       lastStatus = result.status;
       lastErrText = result.errText;
@@ -458,6 +649,7 @@ async function callOpenAICompatible(
 ): Promise<AICompletionResponse> {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const endpoint = `${cleanBase}/chat/completions`;
+  const useStream = Boolean(req.onTextChunk) && !req.expectJson;
 
   const body: Record<string, unknown> = {
     model: creds.model,
@@ -468,40 +660,110 @@ async function callOpenAICompatible(
       { role: 'user', content: req.userPrompt },
     ],
     ...(req.expectJson ? { response_format: { type: 'json_object' } } : {}),
+    ...(useStream ? { stream: true, stream_options: { include_usage: true } } : {}),
   };
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${creds.apiKey}`,
-    },
-    body: JSON.stringify(body),
-  });
+  if (useStream) {
+    let accumulated = '';
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Erro na API (${creds.provider}, ${res.status}): ${errText.slice(0, 400)}`);
+    const streamRes = await fetchAndReadSSE(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${creds.apiKey}`,
+        },
+        body: JSON.stringify(body),
+      },
+      {
+        firstByteMs: req.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+        idleMs: req.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+        totalMs: req.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS,
+      },
+      (payload) => {
+        try {
+          const parsed = JSON.parse(payload) as {
+            choices?: Array<{ delta?: { content?: string } }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+          };
+          if (parsed.usage) {
+            promptTokens = parsed.usage.prompt_tokens ?? promptTokens;
+            completionTokens = parsed.usage.completion_tokens ?? completionTokens;
+            totalTokens = parsed.usage.total_tokens ?? totalTokens;
+          }
+          const delta = parsed.choices?.[0]?.delta?.content;
+          if (delta) {
+            accumulated += delta;
+            req.onTextChunk?.(delta, accumulated);
+          }
+        } catch {
+          // Ignora pacotes parciais
+        }
+      }
+    );
+
+    if (!streamRes.ok) {
+      throw new Error(`Erro na API (${creds.provider}, ${streamRes.status}): ${streamRes.errText.slice(0, 400)}`);
+    }
+
+    const text = accumulated.trim();
+    if (!text) {
+      throw new Error(`A API (${creds.provider}) retornou uma resposta vazia.`);
+    }
+
+    return {
+      text,
+      provider: creds.provider,
+      model: creds.model,
+      promptTokens,
+      completionTokens,
+      totalTokens: totalTokens || promptTokens + completionTokens,
+    };
   }
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), req.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${creds.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
 
-  const text = data.choices?.[0]?.message?.content?.trim() || '';
-  if (!text) {
-    throw new Error(`A API (${creds.provider}) retornou uma resposta vazia.`);
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Erro na API (${creds.provider}, ${res.status}): ${errText.slice(0, 400)}`);
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+    };
+
+    const text = data.choices?.[0]?.message?.content?.trim() || '';
+    if (!text) {
+      throw new Error(`A API (${creds.provider}) retornou uma resposta vazia.`);
+    }
+
+    return {
+      text,
+      provider: creds.provider,
+      model: creds.model,
+      promptTokens: data.usage?.prompt_tokens ?? 0,
+      completionTokens: data.usage?.completion_tokens ?? 0,
+      totalTokens: data.usage?.total_tokens ?? 0,
+    };
+  } finally {
+    clearTimeout(timer);
   }
-
-  return {
-    text,
-    provider: creds.provider,
-    model: creds.model,
-    promptTokens: data.usage?.prompt_tokens ?? 0,
-    completionTokens: data.usage?.completion_tokens ?? 0,
-    totalTokens: data.usage?.total_tokens ?? 0,
-  };
 }
 
 async function callAnthropic(
@@ -509,52 +771,131 @@ async function callAnthropic(
   req: AICompletionRequest
 ): Promise<AICompletionResponse> {
   const endpoint = 'https://api.anthropic.com/v1/messages';
+  const useStream = Boolean(req.onTextChunk) && !req.expectJson;
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': creds.apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
+  if (useStream) {
+    let accumulated = '';
+    let promptTokens = 0;
+    let completionTokens = 0;
+
+    const streamRes = await fetchAndReadSSE(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': creds.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: creds.model,
+          max_tokens: req.maxTokens ?? 4096,
+          temperature: req.temperature ?? 0.85,
+          system: req.systemPrompt,
+          messages: [{ role: 'user', content: req.userPrompt }],
+          stream: true,
+        }),
+      },
+      {
+        firstByteMs: req.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+        idleMs: req.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+        totalMs: req.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS,
+      },
+      (payload) => {
+        try {
+          const ev = JSON.parse(payload) as {
+            type?: string;
+            message?: { usage?: { input_tokens?: number } };
+            usage?: { output_tokens?: number };
+            delta?: { type?: string; text?: string };
+          };
+          if (ev.type === 'message_start' && ev.message?.usage?.input_tokens) {
+            promptTokens = ev.message.usage.input_tokens;
+          }
+          if (ev.type === 'message_delta' && ev.usage?.output_tokens) {
+            completionTokens = ev.usage.output_tokens;
+          }
+          if (ev.type === 'content_block_delta' && ev.delta?.text) {
+            accumulated += ev.delta.text;
+            req.onTextChunk?.(ev.delta.text, accumulated);
+          }
+        } catch {
+          // Ignora pacotes parciais
+        }
+      }
+    );
+
+    if (!streamRes.ok) {
+      throw new Error(`Erro na API da Anthropic (${streamRes.status}): ${streamRes.errText.slice(0, 400)}`);
+    }
+
+    const text = accumulated.trim();
+    if (!text) {
+      throw new Error('A API da Anthropic retornou uma resposta vazia.');
+    }
+
+    return {
+      text,
+      provider: 'anthropic',
       model: creds.model,
-      max_tokens: req.maxTokens ?? 4096,
-      temperature: req.temperature ?? 0.85,
-      system: req.systemPrompt,
-      messages: [{ role: 'user', content: req.userPrompt }],
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Erro na API da Anthropic (${res.status}): ${errText.slice(0, 400)}`);
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+    };
   }
 
-  const data = (await res.json()) as {
-    content?: Array<{ type: string; text?: string }>;
-    usage?: { input_tokens?: number; output_tokens?: number };
-  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), req.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': creds.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: creds.model,
+        max_tokens: req.maxTokens ?? 4096,
+        temperature: req.temperature ?? 0.85,
+        system: req.systemPrompt,
+        messages: [{ role: 'user', content: req.userPrompt }],
+      }),
+      signal: controller.signal,
+    });
 
-  const text =
-    data.content
-      ?.filter((c) => c.type === 'text')
-      .map((c) => c.text || '')
-      .join('')
-      .trim() || '';
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Erro na API da Anthropic (${res.status}): ${errText.slice(0, 400)}`);
+    }
 
-  if (!text) {
-    throw new Error('A API da Anthropic retornou uma resposta vazia.');
+    const data = (await res.json()) as {
+      content?: Array<{ type: string; text?: string }>;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+
+    const text =
+      data.content
+        ?.filter((c) => c.type === 'text')
+        .map((c) => c.text || '')
+        .join('')
+        .trim() || '';
+
+    if (!text) {
+      throw new Error('A API da Anthropic retornou uma resposta vazia.');
+    }
+
+    const pt = data.usage?.input_tokens ?? 0;
+    const ct = data.usage?.output_tokens ?? 0;
+    return {
+      text,
+      provider: 'anthropic',
+      model: creds.model,
+      promptTokens: pt,
+      completionTokens: ct,
+      totalTokens: pt + ct,
+    };
+  } finally {
+    clearTimeout(timer);
   }
-
-  const pt = data.usage?.input_tokens ?? 0;
-  const ct = data.usage?.output_tokens ?? 0;
-  return {
-    text,
-    provider: 'anthropic',
-    model: creds.model,
-    promptTokens: pt,
-    completionTokens: ct,
-    totalTokens: pt + ct,
-  };
 }

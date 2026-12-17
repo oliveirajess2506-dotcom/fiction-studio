@@ -239,9 +239,15 @@ const AppShell: React.FC = () => {
           anyCompleted = true;
           setReadyBannerJob(job);
           const titleLabel = job.storyTitle ? ` de "${job.storyTitle}"` : '';
-          const msg = job.resultChapterNumber
-            ? `Capítulo ${job.resultChapterNumber}${titleLabel} está pronto!`
-            : `Novo capítulo${titleLabel} pronto!`;
+          const isQuick = job.operation.startsWith('quick_scene');
+          const isRewrite = job.operation.startsWith('rewrite_chapter');
+          const msg = isQuick
+            ? `Cena adicionada ao Capítulo ${job.resultChapterNumber || ''}${titleLabel}!`
+            : isRewrite
+              ? `Nova versão do Capítulo ${job.resultChapterNumber || ''}${titleLabel} pronta!`
+              : job.resultChapterNumber
+                ? `Capítulo ${job.resultChapterNumber}${titleLabel} está pronto!`
+                : `Novo capítulo${titleLabel} pronto!`;
           notify(msg);
 
           if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
@@ -291,7 +297,7 @@ const AppShell: React.FC = () => {
     if (!hasActiveBackgroundJob) return;
     const timer = window.setInterval(() => {
       void syncBackgroundJobs();
-    }, 2500);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [hasActiveBackgroundJob, syncBackgroundJobs]);
 
